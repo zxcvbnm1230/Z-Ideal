@@ -289,6 +289,60 @@ mod scene_binding_tests {
     }
 
     #[test]
+    fn host_api_operations_are_bounded_per_callback_and_discard_commands() {
+        let mut script = load(
+            r#"
+            return {
+                start = function(self, engine)
+                    local i = 0
+                    while i < 4097 do
+                        engine.entities.spawn()
+                        i = i + 1
+                    end
+                end
+            }
+        "#,
+        );
+        let mut world = World::new();
+        let error = script
+            .start_with_world(&mut world)
+            .expect_err("host API quota must stop repeated native calls");
+        assert!(matches!(error, ScriptError::Execution { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("host API operation budget exceeded")
+        );
+        assert!(world.entities().is_empty());
+        assert_eq!(script.state(), super::ScriptState::Loaded);
+    }
+
+    #[test]
+    fn host_api_budget_is_reset_for_each_lifecycle_callback() {
+        let mut script = load(
+            r#"
+            return {
+                start = function(self, engine)
+                    for i = 1, 2048 do engine.entities.spawn() end
+                end,
+                update = function(self, dt, engine)
+                    for i = 1, 2048 do engine.entities.spawn() end
+                end
+            }
+        "#,
+        );
+        let mut world = World::new();
+        script
+            .start_with_world(&mut world)
+            .expect("start under per-callback budget");
+        assert_eq!(world.entities().len(), 2048);
+        script
+            .update_with_world(&mut world, 0.016)
+            .expect("fresh update budget");
+        assert_eq!(world.entities().len(), 4096);
+    }
+
+    #[test]
     fn engine_api_tables_expire_after_the_callback_that_received_them() {
         let mut script = load(
             r#"
@@ -627,6 +681,15 @@ mod generic_component_tests {
     use z_ideal_scene::{Component, World};
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct LargePayload {
+        data: String,
+    }
+
+    impl Component for LargePayload {
+        const ID: &'static str = "test.script_large_payload";
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Health {
         current: u32,
@@ -647,6 +710,84 @@ mod generic_component_tests {
     fn load(source: &str) -> ScriptInstance {
         ScriptInstance::load("components.lua", source, ScriptConfig::default())
             .expect("load script")
+    }
+
+    #[test]
+    fn component_snapshot_rejects_a_single_oversized_component_before_materializing_json_value() {
+        let mut script = load("return { start = function() end }");
+        script
+            .register_component::<LargePayload>()
+            .expect("register payload");
+        let mut world = World::new();
+        world
+            .register_component::<LargePayload>()
+            .expect("register world payload");
+        let entity = world.spawn().expect("spawn entity");
+        world
+            .insert(
+                entity,
+                LargePayload {
+                    data: "x".repeat(super::MAX_SCRIPT_COMPONENT_SNAPSHOT_ENTRY_BYTES + 1),
+                },
+            )
+            .expect("insert large payload");
+
+        assert!(matches!(
+            script.start_with_world(&mut world),
+            Err(ScriptError::ComponentSnapshot { .. })
+        ));
+        assert_eq!(script.state(), super::ScriptState::Loaded);
+    }
+
+    #[test]
+    fn component_snapshot_rejects_worlds_above_the_entity_count_limit() {
+        let mut script = load("return { start = function() end }");
+        let mut world = World::new();
+        for _ in 0..=super::MAX_SCRIPT_SNAPSHOT_ENTITIES {
+            world.spawn().expect("spawn entity");
+        }
+
+        assert!(matches!(
+            script.start_with_world(&mut world),
+            Err(ScriptError::ComponentSnapshotLimitExceeded {
+                resource: "entity count",
+                actual,
+                maximum: super::MAX_SCRIPT_SNAPSHOT_ENTITIES,
+            }) if actual == super::MAX_SCRIPT_SNAPSHOT_ENTITIES + 1
+        ));
+        assert_eq!(script.state(), super::ScriptState::Loaded);
+    }
+
+    #[test]
+    fn component_snapshot_rejects_aggregate_data_above_the_callback_limit() {
+        let mut script = load("return { start = function() end }");
+        script
+            .register_component::<LargePayload>()
+            .expect("register payload");
+        let mut world = World::new();
+        world
+            .register_component::<LargePayload>()
+            .expect("register world payload");
+        for _ in 0..10 {
+            let entity = world.spawn().expect("spawn entity");
+            world
+                .insert(
+                    entity,
+                    LargePayload {
+                        data: "x".repeat(900 * 1024),
+                    },
+                )
+                .expect("insert large payload");
+        }
+
+        assert!(matches!(
+            script.start_with_world(&mut world),
+            Err(ScriptError::ComponentSnapshotLimitExceeded {
+                resource: "serialized bytes",
+                ..
+            })
+        ));
+        assert_eq!(script.state(), super::ScriptState::Loaded);
     }
 
     #[test]
@@ -878,6 +1019,93 @@ mod reload_tests {
         assert_eq!(script.state(), ScriptState::Loaded);
         script.start().expect("start replacement");
         script.update(0.016).expect("update replacement");
+    }
+
+    #[test]
+    fn reload_with_state_migrates_json_compatible_data_between_vms() {
+        let mut script = ScriptInstance::load(
+            "reload-state.lua",
+            r#"
+                return {
+                    start = function(self) self.counter = 42 end,
+                    save_state = function(self) return { counter = self.counter } end
+                }
+            "#,
+            ScriptConfig::default(),
+        )
+        .expect("load initial script");
+        script.start().expect("start initial script");
+        script.shutdown().expect("shutdown initial script");
+
+        script
+            .reload_with_state(
+                r#"
+                    return {
+                        restore_state = function(self, state) self.counter = state.counter end,
+                        update = function(self) assert(self.counter == 42) end
+                    }
+                "#,
+                ScriptConfig::default(),
+            )
+            .expect("reload with state");
+        assert_eq!(script.state(), ScriptState::Loaded);
+        script.start().expect("start replacement");
+        script.update(0.016).expect("verify migrated state");
+    }
+
+    #[test]
+    fn failed_state_restore_preserves_the_previous_instance() {
+        let mut script = ScriptInstance::load(
+            "reload-state.lua",
+            r#"
+                return {
+                    start = function(self) self.counter = 7 end,
+                    update = function(self) assert(self.counter == 7) end,
+                    save_state = function(self) return { counter = self.counter } end
+                }
+            "#,
+            ScriptConfig::default(),
+        )
+        .expect("load initial script");
+        script.start().expect("start initial script");
+        script.shutdown().expect("shutdown initial script");
+
+        assert!(matches!(
+            script.reload_with_state(
+                "return { restore_state = function(self, state) error('migration rejected') end }",
+                ScriptConfig::default()
+            ),
+            Err(ScriptError::Execution {
+                phase: super::super::ScriptPhase::Reload,
+                ..
+            })
+        ));
+        script
+            .reload_with_state(
+                "return { restore_state = function(self, state) assert(state.counter == 7); self.counter = state.counter end, update = function(self) assert(self.counter == 7) end }",
+                ScriptConfig::default(),
+            )
+            .expect("migrate from the still-live original instance");
+        script.start().expect("start replacement");
+        script.update(0.016).expect("original state remains intact");
+    }
+
+    #[test]
+    fn oversized_state_migration_is_rejected_without_replacing_script() {
+        let mut script = ScriptInstance::load(
+            "reload-state.lua",
+            "return { save_state = function(self) return string.rep('x', 1100000) end }",
+            ScriptConfig::default(),
+        )
+        .expect("load initial script");
+        assert!(matches!(
+            script.reload_with_state("return {}", ScriptConfig::default()),
+            Err(ScriptError::MigrationStateTooLarge { .. })
+        ));
+        assert_eq!(script.state(), ScriptState::Loaded);
+        script
+            .reload("return {}", ScriptConfig::default())
+            .expect("original instance remains reloadable");
     }
 
     #[test]
@@ -1342,5 +1570,96 @@ mod time_budget_tests {
         assert_eq!(phase, ScriptPhase::Update);
         assert!(message.contains("script time budget exceeded"));
         assert!(started_at.elapsed() < Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod scene_api_boundary_tests {
+    use super::{ScriptConfig, ScriptError, ScriptInstance};
+    use z_ideal_math::Transform;
+    use z_ideal_scene::World;
+
+    fn load(source: &str) -> ScriptInstance {
+        ScriptInstance::load("scene_api_boundaries.lua", source, ScriptConfig::default())
+            .expect("load script")
+    }
+
+    #[test]
+    fn hierarchy_api_rejects_a_cycle_without_corrupting_existing_parent_links() {
+        let mut script = load(
+            r#"
+            return {
+                start = function(self, engine)
+                    self.parent = engine.entities.spawn()
+                    self.child = engine.entities.spawn()
+                end,
+                update = function(self, dt, engine)
+                    if self.linked then
+                        engine.entities.set_parent(self.parent, self.child)
+                    else
+                        engine.entities.set_parent(self.child, self.parent)
+                        self.linked = true
+                    end
+                end
+            }
+        "#,
+        );
+        let mut world = World::new();
+        script.start_with_world(&mut world).expect("spawn entities");
+        let entities = world.entities();
+
+        script
+            .update_with_world(&mut world, 0.016)
+            .expect("create valid parent link");
+        assert_eq!(world.parent_of(entities[1]), Some(entities[0]));
+
+        assert!(matches!(
+            script.update_with_world(&mut world, 0.016),
+            Err(ScriptError::CommandApplication { .. })
+        ));
+        assert_eq!(world.parent_of(entities[1]), Some(entities[0]));
+        assert_eq!(world.parent_of(entities[0]), None);
+    }
+
+    #[test]
+    fn component_api_rejects_unknown_ids_for_reads_and_removals() {
+        for operation in [
+            r#"engine.components.get(entity, "missing.component")"#,
+            r#"engine.components.remove(entity, "missing.component")"#,
+        ] {
+            let source = format!(
+                "return {{ start = function(self, engine) local entity = engine.entities.spawn(); {operation} end }}"
+            );
+            let mut script = load(&source);
+            let mut world = World::new();
+            assert!(matches!(
+                script.start_with_world(&mut world),
+                Err(ScriptError::Execution { .. })
+            ));
+            assert!(world.entities().is_empty());
+        }
+    }
+
+    #[test]
+    fn transform_api_rejects_malformed_vector_lengths_and_non_finite_values() {
+        for transform in [
+            r#"{ translation = {1, 2}, rotation = {0, 0, 0, 1}, scale = {1, 1, 1} }"#,
+            r#"{ translation = {0/0, 0, 0}, rotation = {0, 0, 0, 1}, scale = {1, 1, 1} }"#,
+        ] {
+            let source = format!(
+                "return {{ start = function(self, engine) local entity = engine.entities.spawn(); engine.transforms.set(entity, {transform}) end }}"
+            );
+            let mut script = load(&source);
+            let mut world = World::new();
+            world
+                .register_component::<Transform>()
+                .expect("register Transform");
+
+            assert!(matches!(
+                script.start_with_world(&mut world),
+                Err(ScriptError::Execution { .. })
+            ));
+            assert!(world.entities().is_empty());
+        }
     }
 }

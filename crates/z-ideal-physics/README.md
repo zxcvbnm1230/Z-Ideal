@@ -70,10 +70,15 @@ handles to generation-safe physics handles.
 
 Call synchronize before stepping to create bodies for entities carrying both
 components, update static/kinematic poses, recreate bodies when descriptors
-change, and destroy bodies after component removal or entity despawn. After
-one or more fixed steps, call writeback_dynamic_transforms to copy dynamic
-poses into scene Transform components. It does not perform presentation
-interpolation.
+change, and destroy bodies after component removal or entity despawn. It first
+validates all participating world transforms and complete scaled body/collider
+descriptors before changing native bodies. This protects existing bodies from
+invalid component values introduced through mutable ECS access. Native backend
+allocation failures during the subsequent create/destroy operations can still
+leave a partially synchronized set; callers should retry synchronization after
+resolving the reported error. After one or more fixed steps, call
+writeback_dynamic_transforms to copy dynamic poses into scene Transform
+components. It does not perform presentation interpolation.
 
 PhysicsScene composes the complete ECS parent chain and submits world-space
 body poses. Dynamic world poses are converted back into local transforms after
@@ -89,10 +94,13 @@ entities with only one of RigidBody or Collider do not participate.
 
 ## Current scope boundaries
 
-Ray casts, convex shape casts, overlap queries, parented physics transforms and
-primitive collider scaling are implemented. Joints, mesh colliders, compound
-colliders and height fields remain future Phase 5 work.
-Box3D-specific IDs and types remain private to this crate.
+Ray casts, convex shape casts, overlap queries, parented physics transforms,
+primitive collider scaling and weld joints are implemented. Weld joints use
+world-unique generation-checked handles, body-local constraint frames and
+validated non-negative tuning parameters. Destroying either connected body
+invalidates the joint handle; explicit joint destruction optionally wakes the
+connected bodies. Joint handles and Box3D-specific IDs/types remain private to
+the adapter boundary except for engine-owned opaque handle types.
 
 The pinned backend is boxddd 0.4.0, an experimental 0.x safe wrapper around
 Box3D. It builds the vendored native C engine for supported desktop targets.

@@ -9,4 +9,7 @@ license.workspace = true
 [dependencies]
 z-ideal-runtime = { path = "../../crates/z-ideal-runtime" }
 z-ideal-core = { path = "../../crates/z-ideal-core" }
+z-ideal-platform = { path = "../../crates/z-ideal-platform" }
+z-ideal-renderer = { path = "../../crates/z-ideal-renderer" }
+winit.workspace = true
 tracing.workspace = true

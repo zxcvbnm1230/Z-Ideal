@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   lavapipe-offscreen:
-    name: Mesa lavapipe offscreen and X11 presentation
+    name: Mesa lavapipe offscreen and Wayland presentation
     runs-on: ubuntu-24.04
     env:
       RUST_BACKTRACE: 1
@@ -28,7 +28,7 @@ jobs:
       - name: Install software Vulkan driver and validation layer
         run: |
           sudo apt-get update
-          sudo apt-get install --yes mesa-vulkan-drivers vulkan-validationlayers vulkan-tools xvfb xauth libxkbcommon-x11-0
+          sudo apt-get install --yes mesa-vulkan-drivers vulkan-validationlayers vulkan-tools weston libwayland-dev libxkbcommon-dev
       - name: Discover and verify lavapipe and validation layer
         run: |
           echo "Installed Vulkan ICD manifests:"
@@ -56,5 +56,20 @@ jobs:
         run: cargo test -p z-ideal-runtime --all-features --test vulkan_scene -- --ignored --nocapture
       - name: Run runtime SSAO compute and readback validation
         run: cargo test -p z-ideal-runtime --all-features --test vulkan_ssao -- --ignored --nocapture
-      - name: Run X11 swapchain presentation and depth-attachment validation
-        run: xvfb-run -a cargo test -p z-ideal-renderer --all-features --test vulkan_swapchain -- --ignored --nocapture
+      - name: Start headless Wayland compositor
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          weston --backend=headless-backend.so --renderer=pixman --socket=wayland-zideal --idle-time=0 --log=/tmp/weston.log &
+          for attempt in $(seq 1 50); do
+            if [[ -S "$XDG_RUNTIME_DIR/wayland-zideal" ]]; then
+              break
+            fi
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/wayland-zideal" || { cat /tmp/weston.log; exit 1; }
+          echo "WAYLAND_DISPLAY=wayland-zideal" >> "$GITHUB_ENV"
+      - name: Run Wayland swapchain presentation and depth-attachment validation
+        run: cargo test -p z-ideal-renderer --all-features --test vulkan_swapchain -- --ignored --nocapture

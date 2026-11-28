@@ -2,7 +2,7 @@
 use crate::memory::{MemoryAllocation, checked_least_common_multiple};
 use crate::{VulkanDevice, VulkanError, api_error};
 use ash::vk;
-use std::ptr;
+use std::{marker::PhantomData, ptr, sync::Arc};
 
 /// Memory placement policy for a buffer allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,9 +39,13 @@ pub struct BufferConfig {
 /// the buffer through its submission fence; dropping the final borrow destroys the
 /// handle and returns its suballocation without stalling unrelated device queues.
 pub struct VulkanBuffer<'device> {
-    pub(super) device: &'device VulkanDevice,
-    handle: vk::Buffer,
+    // Keep the allocation before the device owner: fields are dropped in
+    // declaration order after Drop, so standalone memory is freed while VkDevice
+    // is still alive, and pooled ranges are returned before allocator teardown.
     allocation: MemoryAllocation,
+    pub(super) device: Arc<VulkanDevice>,
+    _device_lifetime: PhantomData<&'device VulkanDevice>,
+    handle: vk::Buffer,
     size: vk::DeviceSize,
     pub(super) usage: vk::BufferUsageFlags,
     memory_flags: vk::MemoryPropertyFlags,
@@ -52,6 +56,20 @@ pub struct VulkanBuffer<'device> {
 impl<'device> VulkanBuffer<'device> {
     /// Creates a buffer and compatible suballocation on the supplied device.
     pub fn new(device: &'device VulkanDevice, config: BufferConfig) -> Result<Self, VulkanError> {
+        Self::new_owned(device, config)
+    }
+
+    /// Creates a buffer that retains shared ownership of its Vulkan device.
+    ///
+    /// This form is used by persistent GPU assets that must outlive the stack frame
+    /// or owner that created them. The resource keeps the logical device alive until
+    /// after its Vulkan buffer and memory allocation have been destroyed.
+    pub(crate) fn new_owned(
+        device: &VulkanDevice,
+        config: BufferConfig,
+    ) -> Result<VulkanBuffer<'static>, VulkanError> {
+        let device_owner = device.shared_owner()?;
+        let device = device_owner.as_ref();
         if config.size == 0 {
             return Err(VulkanError::InvalidBufferSize);
         }
@@ -130,8 +148,9 @@ impl<'device> VulkanBuffer<'device> {
             return Err(api_error("bind Vulkan buffer memory", error));
         }
         let memory_flags = allocation.property_flags();
-        Ok(Self {
-            device,
+        Ok(VulkanBuffer {
+            device: device_owner,
+            _device_lifetime: PhantomData,
             handle,
             allocation,
             size: config.size,

@@ -3,7 +3,7 @@
 
 use std::{
     ffi::{CStr, CString, NulError},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use ash::{Entry, vk};
@@ -29,6 +29,7 @@ mod surface;
 mod swapchain;
 mod sync;
 mod texture;
+mod window_renderer;
 
 pub use buffer::{BufferConfig, BufferMemoryLocation, VulkanBuffer};
 pub use command::{
@@ -67,6 +68,7 @@ pub use surface::VulkanSurface;
 pub use swapchain::{AcquireResult, PresentResult, SwapchainConfig, VulkanSwapchain};
 pub use sync::{FenceConfig, FenceWaitResult, VulkanFence, VulkanSemaphore};
 pub use texture::{TextureColorSpace, TextureUploadError, VulkanTexture2D};
+pub use window_renderer::{VulkanWindowRenderer, WindowFrameResult};
 
 /// Stable package identifier.
 pub const CRATE_NAME: &str = "z-ideal-renderer";
@@ -125,6 +127,12 @@ pub enum VulkanError {
     /// The requested validation layer is missing.
     #[error("requested Vulkan validation layer is unavailable: {0}")]
     MissingValidationLayer(String),
+    /// A clear color contains a non-finite channel.
+    #[error("Vulkan clear color channels must be finite")]
+    InvalidClearColor,
+    /// The logical-device shared owner could not be upgraded.
+    #[error("Vulkan logical-device owner is no longer available")]
+    DeviceOwnerUnavailable,
     /// The validation diagnostic log mutex was poisoned.
     #[error("Vulkan validation diagnostic log was poisoned")]
     ValidationLogPoisoned,
@@ -673,6 +681,7 @@ pub struct PhysicalDeviceInfo {
 /// does not, a compute-capable family is preferred for transfer work so compute
 /// pipelines remain executable through the selected compute queue wrapper.
 pub struct VulkanDevice {
+    self_weak: Weak<VulkanDevice>,
     _instance: Arc<VulkanInstance>,
     handle: ash::Device,
     physical_device: vk::PhysicalDevice,
@@ -700,7 +709,7 @@ pub struct VulkanDevice {
 
 impl VulkanDevice {
     /// Selects a graphics-capable device and creates its logical device.
-    pub fn new(instance: Arc<VulkanInstance>) -> Result<Self, VulkanError> {
+    pub fn new(instance: Arc<VulkanInstance>) -> Result<Arc<Self>, VulkanError> {
         Self::new_internal(instance, None)
     }
 
@@ -708,7 +717,7 @@ impl VulkanDevice {
     pub fn new_for_surface(
         instance: Arc<VulkanInstance>,
         surface: &VulkanSurface,
-    ) -> Result<Self, VulkanError> {
+    ) -> Result<Arc<Self>, VulkanError> {
         if !Arc::ptr_eq(&instance, &surface.instance) {
             return Err(VulkanError::Surface(
                 "surface and device must belong to the same Vulkan instance".to_owned(),
@@ -720,7 +729,7 @@ impl VulkanDevice {
     fn new_internal(
         instance: Arc<VulkanInstance>,
         surface: Option<&VulkanSurface>,
-    ) -> Result<Self, VulkanError> {
+    ) -> Result<Arc<Self>, VulkanError> {
         // SAFETY: The instance is live and retained by this device.
         let physical_devices = unsafe {
             instance
@@ -956,7 +965,8 @@ impl VulkanDevice {
         let memory_allocator =
             memory::MemoryAllocator::new(&handle, memory_properties, max_memory_allocation_count);
 
-        Ok(Self {
+        Ok(Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             _instance: instance,
             handle,
             physical_device,
@@ -980,7 +990,13 @@ impl VulkanDevice {
             max_storage_buffer_range,
             info,
             memory_allocator,
-        })
+        }))
+    }
+
+    fn shared_owner(&self) -> Result<Arc<Self>, VulkanError> {
+        self.self_weak
+            .upgrade()
+            .ok_or(VulkanError::DeviceOwnerUnavailable)
     }
 
     /// Returns the raw logical device for renderer-internal or unsafe integration.
@@ -1135,8 +1151,8 @@ impl Drop for VulkanDevice {
 /// Owns a Vulkan instance and logical device for one renderer session.
 pub struct VulkanContext {
     instance: Arc<VulkanInstance>,
-    surface: Option<VulkanSurface>,
-    device: VulkanDevice,
+    surface: Option<Arc<VulkanSurface>>,
+    device: Arc<VulkanDevice>,
 }
 
 impl VulkanContext {
@@ -1161,7 +1177,7 @@ impl VulkanContext {
             config,
             &required_extensions,
         )?);
-        let surface = VulkanSurface::new(Arc::clone(&instance), window)?;
+        let surface = Arc::new(VulkanSurface::new(Arc::clone(&instance), window)?);
         let device = VulkanDevice::new_for_surface(Arc::clone(&instance), &surface)?;
         Ok(Self {
             instance,
@@ -1173,7 +1189,7 @@ impl VulkanContext {
     /// Returns the optional presentation surface.
     #[must_use]
     pub fn surface(&self) -> Option<&VulkanSurface> {
-        self.surface.as_ref()
+        self.surface.as_deref()
     }
 
     /// Returns the instance owner.
@@ -1184,8 +1200,14 @@ impl VulkanContext {
 
     /// Returns the logical-device owner.
     #[must_use]
-    pub const fn device(&self) -> &VulkanDevice {
-        &self.device
+    pub fn device(&self) -> &VulkanDevice {
+        self.device.as_ref()
+    }
+
+    /// Returns a shared logical-device owner for long-lived frame schedulers and swapchains.
+    #[must_use]
+    pub fn device_owner(&self) -> Arc<VulkanDevice> {
+        Arc::clone(&self.device)
     }
 
     /// Creates a swapchain for the attached window surface.
@@ -1193,9 +1215,9 @@ impl VulkanContext {
         &self,
         window_extent: [u32; 2],
         config: SwapchainConfig,
-    ) -> Result<VulkanSwapchain<'_>, VulkanError> {
-        let surface = self.surface.as_ref().ok_or(VulkanError::MissingSurface)?;
-        VulkanSwapchain::new(&self.device, surface, window_extent, config)
+    ) -> Result<VulkanSwapchain, VulkanError> {
+        let surface = Arc::clone(self.surface.as_ref().ok_or(VulkanError::MissingSurface)?);
+        VulkanSwapchain::new(Arc::clone(&self.device), surface, window_extent, config)
     }
 }
 

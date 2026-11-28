@@ -7,3 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+z-ideal-assets = { path = "../z-ideal-assets" }
+z-ideal-runtime = { path = "../z-ideal-runtime" }
+z-ideal-scripting = { path = "../z-ideal-scripting" }
+thiserror.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+z-ideal-scene = { path = "../z-ideal-scene" }

@@ -13,7 +13,7 @@ use crate::{
 };
 
 trait CommandResource {}
-impl CommandResource for VulkanRenderPass<'_> {}
+impl CommandResource for VulkanRenderPass {}
 impl CommandResource for VulkanFramebuffer<'_, '_, '_, '_> {}
 impl CommandResource for VulkanSwapchainFramebuffer<'_, '_, '_> {}
 impl CommandResource for VulkanGraphicsPipeline<'_, '_, '_> {}
@@ -433,17 +433,17 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     /// Begins a render pass with one clear value per render-pass attachment.
     pub fn begin_render_pass(
         &mut self,
-        render_pass: &'recording VulkanRenderPass<'device>,
+        render_pass: &'recording VulkanRenderPass,
         framebuffer: &'recording VulkanFramebuffer<'_, '_, '_, 'device>,
         clear_values: &[vk::ClearValue],
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
         if !queue_supports_graphics(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device)
+            || !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device.as_ref())
             || !std::ptr::eq(
                 self.buffer_mut().pool.device,
-                framebuffer.render_pass().device,
+                framebuffer.render_pass().device.as_ref(),
             )
             || framebuffer.render_pass().handle() != render_pass.handle()
             || clear_values.len() != render_pass.attachment_count()
@@ -481,17 +481,17 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     /// Begins a render pass using one image from the active swapchain.
     pub fn begin_swapchain_render_pass(
         &mut self,
-        render_pass: &'recording VulkanRenderPass<'device>,
+        render_pass: &'recording VulkanRenderPass,
         framebuffer: &'recording VulkanSwapchainFramebuffer<'_, '_, 'device>,
         clear_values: &[vk::ClearValue],
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
         if !queue_supports_graphics(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device)
+            || !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device.as_ref())
             || !std::ptr::eq(
                 self.buffer_mut().pool.device,
-                framebuffer.render_pass().device,
+                framebuffer.render_pass().device.as_ref(),
             )
             || framebuffer.render_pass().handle() != render_pass.handle()
             || clear_values.len() != render_pass.attachment_count()
@@ -541,10 +541,10 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     /// Advances to the next subpass in the active render pass.
     pub fn next_subpass(
         &mut self,
-        render_pass: &'recording VulkanRenderPass<'device>,
+        render_pass: &'recording VulkanRenderPass,
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
-        if !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device)
+        if !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device.as_ref())
             || self.buffer_mut().current_render_pass != Some(render_pass.handle())
             || self.buffer_mut().current_subpass + 1 >= render_pass.subpass_count() as u32
         {
@@ -714,7 +714,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
             return Err(VulkanError::InvalidCommandBufferState);
         }
         for (buffer, offset) in buffers.iter().zip(offsets) {
-            if !std::ptr::eq(self.buffer_mut().pool.device, buffer.device)
+            if !std::ptr::eq(self.buffer_mut().pool.device, buffer.device.as_ref())
                 || !buffer.usage.contains(vk::BufferUsageFlags::VERTEX_BUFFER)
                 || *offset >= buffer.size()
             {
@@ -749,7 +749,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
         if !queue_supports_graphics(self.buffer_mut().pool.queue_flags)
-            || !std::ptr::eq(self.buffer_mut().pool.device, buffer.device)
+            || !std::ptr::eq(self.buffer_mut().pool.device, buffer.device.as_ref())
             || !buffer.usage.contains(vk::BufferUsageFlags::INDEX_BUFFER)
             || offset >= buffer.size()
             || !matches!(index_type, vk::IndexType::UINT16 | vk::IndexType::UINT32)
@@ -923,8 +923,8 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_transfer(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(source.device, self.buffer_mut().pool.device)
-            || !std::ptr::eq(destination.device, self.buffer_mut().pool.device)
+            || !std::ptr::eq(source.device.as_ref(), self.buffer_mut().pool.device)
+            || !std::ptr::eq(destination.device.as_ref(), self.buffer_mut().pool.device)
             || source.handle() == destination.handle()
             || !source.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC)
             || !destination
@@ -974,7 +974,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_transfer(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(source.device, self.buffer_mut().pool.device)
+            || !std::ptr::eq(source.device.as_ref(), self.buffer_mut().pool.device)
             || !std::ptr::eq(destination.device, self.buffer_mut().pool.device)
             || !source.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC)
             || !destination
@@ -1023,7 +1023,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         if !queue_supports_transfer(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
             || !std::ptr::eq(source.device, self.buffer_mut().pool.device)
-            || !std::ptr::eq(destination.device, self.buffer_mut().pool.device)
+            || !std::ptr::eq(destination.device.as_ref(), self.buffer_mut().pool.device)
             || !source
                 .config()
                 .usage
@@ -1336,7 +1336,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
 
         let mut raw_buffers = Vec::with_capacity(buffers.len());
         for transfer in buffers {
-            if !std::ptr::eq(device, transfer.buffer.device)
+            if !std::ptr::eq(device, transfer.buffer.device.as_ref())
                 || !queue_family_transfer_matches(
                     current_family,
                     transfer.source_queue_family,
@@ -1706,9 +1706,9 @@ impl<'device> VulkanQueue<'device> {
     pub fn submit<'recording, 'pool>(
         &self,
         executable: ExecutableCommandBuffer<'recording, 'pool, 'device>,
-        wait_semaphores: &[&VulkanSemaphore<'device>],
+        wait_semaphores: &[&VulkanSemaphore],
         wait_stage_masks: &[vk::PipelineStageFlags],
-        signal_semaphores: &[&VulkanSemaphore<'device>],
+        signal_semaphores: &[&VulkanSemaphore],
     ) -> Result<VulkanSubmission<'recording, 'pool, 'device>, VulkanError> {
         if !std::ptr::eq(self.device, executable.command_buffer.pool.device)
             || executable.command_buffer.pool.queue_family != self.family
@@ -1752,10 +1752,10 @@ impl<'device> VulkanQueue<'device> {
     pub(crate) fn submit_with_fence<'recording, 'pool>(
         &self,
         executable: ExecutableCommandBuffer<'recording, 'pool, 'device>,
-        wait_semaphores: &[&VulkanSemaphore<'device>],
+        wait_semaphores: &[&VulkanSemaphore],
         wait_stage_masks: &[vk::PipelineStageFlags],
-        signal_semaphores: &[&VulkanSemaphore<'device>],
-        fence: Arc<VulkanFence<'device>>,
+        signal_semaphores: &[&VulkanSemaphore],
+        fence: Arc<VulkanFence>,
         slot_lease: Option<Arc<AtomicBool>>,
     ) -> Result<VulkanSubmission<'recording, 'pool, 'device>, VulkanError> {
         if !fence.belongs_to(self.device)
@@ -1830,7 +1830,7 @@ impl<'device> VulkanQueue<'device> {
 /// Retains a submitted command buffer and its descriptor leases until its fence signals.
 pub struct VulkanSubmission<'recording, 'pool, 'device> {
     executable: Option<ExecutableCommandBuffer<'recording, 'pool, 'device>>,
-    fence: Arc<VulkanFence<'device>>,
+    fence: Arc<VulkanFence>,
     completed: bool,
     slot_lease: Option<Arc<AtomicBool>>,
 }
@@ -2561,7 +2561,7 @@ fn validate_buffer_barrier(
     barrier: &BufferBarrier<'_, '_>,
     device: &VulkanDevice,
 ) -> Result<(), VulkanError> {
-    if !std::ptr::eq(device, barrier.buffer.device)
+    if !std::ptr::eq(device, barrier.buffer.device.as_ref())
         || !validate_buffer_barrier_range(barrier.offset, barrier.size, barrier.buffer.size())
     {
         return Err(VulkanError::InvalidCommandBufferState);

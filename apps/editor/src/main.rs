@@ -1,14 +1,30 @@
-//! Z Ideal editor process entry point and asset build commands.
+//! Z Ideal editor process entry point and script asset build commands.
 #![forbid(unsafe_code)]
 
-use std::{env, ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    ffi::OsString,
+    path::PathBuf,
+    process::ExitCode,
+    thread,
+    time::{Duration, Instant},
+};
 
 use z_ideal_assets::ScriptBuildPipeline;
+use z_ideal_editor::ScriptPackageBuildScheduler;
 
 enum Command {
     Launch,
     Help,
-    CookScripts { source: PathBuf, output: PathBuf },
+    CookScripts {
+        source: PathBuf,
+        output: PathBuf,
+    },
+    WatchScripts {
+        source: PathBuf,
+        output: PathBuf,
+        debounce: Duration,
+    },
 }
 
 fn main() -> ExitCode {
@@ -46,6 +62,11 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Command::WatchScripts {
+            source,
+            output,
+            debounce,
+        }) => watch_scripts(source, output, debounce),
         Ok(Command::Launch) => {
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
@@ -65,6 +86,40 @@ fn main() -> ExitCode {
     }
 }
 
+fn watch_scripts(source: PathBuf, output: PathBuf, debounce: Duration) -> ExitCode {
+    let mut scheduler = ScriptPackageBuildScheduler::new(source.clone(), output, debounce);
+    println!(
+        "Watching Lua scripts in {} (debounce: {} ms). Press Ctrl-C to stop.",
+        source.display(),
+        debounce.as_millis()
+    );
+    loop {
+        match scheduler.poll(Instant::now()) {
+            Ok(Some(build)) => {
+                println!(
+                    "Built script package generation {} at {} ({} scripts)",
+                    build.generation(),
+                    build.package().directory().display(),
+                    build.package().len()
+                );
+                tracing::info!(
+                    generation = build.generation(),
+                    package = %build.package().directory().display(),
+                    scripts = build.package().len(),
+                    "published verified script package"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(%error, "automatic script package rebuild failed");
+                eprintln!("script package rebuild failed: {error}");
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
     let Some(command) = args.next() else {
@@ -72,9 +127,12 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command, St
     };
     match command.to_str() {
         Some("--help" | "-h" | "help") => Ok(Command::Help),
-        Some("cook-scripts") => {
+        Some("cook-scripts" | "watch-scripts") => {
+            let watching = command == "watch-scripts";
             let mut source = None;
             let mut output = None;
+            let mut debounce_ms = 250_u64;
+            let mut debounce_seen = false;
             while let Some(option) = args.next() {
                 let option_name = option
                     .to_str()
@@ -88,12 +146,35 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command, St
                     "--source" | "--output" => {
                         return Err(format!("duplicate option: {option_name}"));
                     }
+                    "--debounce-ms" if watching && !debounce_seen => {
+                        let text = value
+                            .to_str()
+                            .ok_or_else(|| "debounce must be a non-negative integer".to_owned())?;
+                        debounce_ms = text
+                            .parse()
+                            .map_err(|_| format!("invalid debounce duration: {text}"))?;
+                        debounce_seen = true;
+                    }
+                    "--debounce-ms" if watching => {
+                        return Err("duplicate option: --debounce-ms".to_owned());
+                    }
+                    "--debounce-ms" => {
+                        return Err("--debounce-ms is only valid with watch-scripts".to_owned());
+                    }
                     _ => return Err(format!("unknown option: {option_name}")),
                 }
             }
             let source = source.ok_or_else(|| "missing required --source".to_owned())?;
             let output = output.ok_or_else(|| "missing required --output".to_owned())?;
-            Ok(Command::CookScripts { source, output })
+            if watching {
+                Ok(Command::WatchScripts {
+                    source,
+                    output,
+                    debounce: Duration::from_millis(debounce_ms),
+                })
+            } else {
+                Ok(Command::CookScripts { source, output })
+            }
         }
         Some(other) => Err(format!("unknown command: {other}")),
         None => Err("command name must be valid UTF-8".to_owned()),
@@ -107,18 +188,20 @@ fn print_help() {
            z-ideal-editor-app\n\
            z-ideal-editor-app --help\n\
            z-ideal-editor-app cook-scripts --source <directory> --output <new-directory>\n\
+           z-ideal-editor-app watch-scripts --source <directory> --output <package-root> [--debounce-ms <milliseconds>]\n\
          \n\
          Commands:\n\
            cook-scripts  Discover, validate and cook Lua sources into a versioned package.\n\
+           watch-scripts Poll, debounce and publish verified immutable packages when Lua sources change.\n\
          \n\
-         The output directory must not already exist."
+         cook-scripts requires a new output directory. watch-scripts creates unique generation directories under its output root."
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Command, parse_command};
-    use std::{ffi::OsString, path::Path};
+    use std::{ffi::OsString, path::Path, time::Duration};
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -142,21 +225,27 @@ mod tests {
     #[test]
     fn parses_script_cooking_paths() {
         assert!(matches!(
-            parse_command(args(&[
-                "cook-scripts",
-                "--source",
-                "assets/scripts",
-                "--output",
-                "build/scripts"
-            ])),
+            parse_command(args(&["cook-scripts", "--source", "assets/scripts", "--output", "build/scripts"])),
             Ok(Command::CookScripts { source, output })
-                if source == Path::new("assets/scripts")
-                    && output == Path::new("build/scripts")
+                if source == Path::new("assets/scripts") && output == Path::new("build/scripts")
         ));
     }
 
     #[test]
-    fn rejects_missing_duplicate_and_unknown_options() {
+    fn parses_script_watch_with_default_and_custom_debounce() {
+        assert!(matches!(
+            parse_command(args(&["watch-scripts", "--source", "scripts", "--output", "build"])),
+            Ok(Command::WatchScripts { source, output, debounce })
+                if source == Path::new("scripts") && output == Path::new("build") && debounce == Duration::from_millis(250)
+        ));
+        assert!(matches!(
+            parse_command(args(&["watch-scripts", "--source", "scripts", "--output", "build", "--debounce-ms", "40"])),
+            Ok(Command::WatchScripts { debounce, .. }) if debounce == Duration::from_millis(40)
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_unknown_and_misplaced_options() {
         assert!(parse_command(args(&["cook-scripts", "--source", "scripts"])).is_err());
         assert!(
             parse_command(args(&[
@@ -178,6 +267,44 @@ mod tests {
                 "--output",
                 "out",
                 "--force"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_command(args(&[
+                "cook-scripts",
+                "--source",
+                "a",
+                "--output",
+                "out",
+                "--debounce-ms",
+                "1"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_command(args(&[
+                "watch-scripts",
+                "--source",
+                "a",
+                "--output",
+                "out",
+                "--debounce-ms",
+                "bad"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_command(args(&[
+                "watch-scripts",
+                "--source",
+                "a",
+                "--output",
+                "out",
+                "--debounce-ms",
+                "1",
+                "--debounce-ms",
+                "2"
             ]))
             .is_err()
         );

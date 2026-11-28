@@ -151,15 +151,19 @@ same callback therefore reads the pre-callback value.
 Events are dispatched through the optional
 `on_event(self, event_name, json_payload, engine)` callback. Names are limited
 to 128 bytes, serialized JSON payloads to 64 KiB and nesting depth to 64.
-Events remain dispatchable
-while updates are paused.
+Events remain dispatchable while updates are paused.
+
+An attached script receives its generation-safe attachment handle as
+`engine.entity`. It is available only while the callback-scoped engine API is
+active; scripts that are not attached to an entity do not receive this field.
 
 `Z_IDEAL_SCRIPT_API_VERSION` reports API version 1. Reload replaces the VM and
 script state only while the instance is Loaded or Shutdown. A Started script
 must first be shut down; use the world-aware shutdown method when it owns scene
-resources. The replacement starts in Loaded state with fresh script state.
-Failed replacement loading leaves the original instance unchanged. Automatic
-hot reload of a running script and state migration are not implemented.
+resources. Ordinary reload starts with fresh script-table state. The optional
+`save_state(self)` and `restore_state(self, state)` hooks support bounded
+JSON-compatible migration, including batch migration of package-managed
+attachments; see Script state migration below.
 
 ## Execution boundary
 
@@ -173,23 +177,85 @@ by default, capped at 100,000,000), checked every 1,000 Lua VM instructions.
 Each VM also has a per-instance allocator limit (16 MiB by default, configurable
 from 256 KiB through 64 MiB). Each chunk and callback also has a 50 ms elapsed
 time budget by default, configurable from 1 ms through 5 s and checked at the
-same instruction-hook interval. Allocation or elapsed-time exhaustion returns
-an execution error and discards that callback's uncommitted scene commands.
+same instruction-hook interval. Each lifecycle callback receives a fresh
+native engine API quota of 4,096 operations; calls beyond that quota fail the
+callback and discard its uncommitted scene commands. Work expanded by prefab
+destruction is charged per affected entity against the same quota. Callback
+component snapshots reject more than 65,536 entities, any single serialized
+component larger than 1 MiB, or more than 8 MiB of aggregate serialized
+component data. The byte limits bound serialized input, not the exact Rust
+heap footprint of the resulting JSON value tree. Allocation, elapsed-time,
+or host API quota exhaustion returns an execution error and discards that
+callback's uncommitted scene commands.
 The memory_used_bytes, memory_limit_bytes and time_budget accessors expose
 runtime budget diagnostics.
 This allocator limit does not include Rust-side component snapshots or other
 host allocations. Protected calls are unavailable so a script cannot catch
 and suppress instruction-budget, time-budget or allocation errors.
 
-**This is not yet a complete hostile-code sandbox.** The elapsed-time check cannot interrupt a long-running native host call, and
-there is no quota for expensive native host APIs. The time budget is therefore
-a soft Lua-execution bound, not a hard callback deadline. Only run trusted project scripts
-until those additional controls and a formal trust policy are in place.
+**This is not a hostile-code sandbox.** The elapsed-time check cannot
+interrupt a long-running native host call. Native host APIs are quota-limited
+to 4,096 operations per callback, and component snapshots have entity-count
+and serialized-byte limits, but these do not provide an exact bound on Rust
+heap overhead or the data volume of every individual host operation. The time
+budget is therefore a soft Lua-execution bound, not a hard callback deadline.
 
-## Remaining Phase 5 work
+### Script trust policy
 
-- Runtime/editor diagnostics integration and automatic package rebuild
-  scheduling when source files change.
-- Hard deadlines for native host calls and native API quotas, plus a documented trusted/untrusted script policy.
-- Automatic hot reload of running scripts with explicit state migration.
-- Broader integration into the packaged runtime loop and editor play mode.
+The current in-process Lua runtime is intended only for trusted project code
+controlled by the game developer. A cooked package, valid manifest, or source
+fingerprint establishes integrity/consistency for the package workflow; it does
+not establish publisher identity or make its scripts safe. Do not execute
+scripts downloaded from users, mods, marketplaces, network peers, or other
+untrusted sources in the game process. Do not treat removal of Lua's OS/IO
+libraries as an operating-system security boundary.
+
+Untrusted scripting requires a separately designed isolation boundary (for
+example, a restricted worker process with an explicit IPC contract, OS-level
+resource limits and termination supervision). That facility is not implemented
+by this crate. Hard deadlines for native host calls, complete host-allocation
+accounting and process isolation remain prerequisites before claiming support
+for hostile scripts.
+
+## Runtime integration and remaining work
+
+`z-ideal-runtime` integrates `ScriptHost` into the fixed-step simulation. Its
+serializable `ScriptSet` component stores ordered project-relative script URIs;
+a verified `RuntimeScriptPackage` supplies the cooked sources. Runtime
+simulation synchronizes package-managed attachments with scene changes,
+starts scripts before simulation, dispatches fixed updates at the physics
+fixed-step boundary, dispatches frame updates and physics events, and shuts
+scripts down during orderly teardown. Script failures are returned in
+`RuntimeFrameReport::script_diagnostics` and emitted through structured runtime
+logging; one script failure does not prevent other attached scripts from
+running.
+
+The editor crate now provides a bounded diagnostics history model, a
+poll-driven debounced package rebuild scheduler, and an EditorPlaySession that
+composes simulation, package publication and diagnostics. The editor executable
+still does not provide a graphical play/stop workflow or diagnostics window.
+The runtime window renderer currently presents clear-only frames; ECS scene
+extraction, persistent GPU resource residency, materials and draw submission
+remain separate renderer integration work. Hard deadlines for native host calls
+are not implemented: the elapsed-time budget is checked at Lua instruction-hook
+intervals and cannot interrupt a long native call. The host API operation quota
+does not bound data volume for every individual operation. Only trusted
+project scripts should be executed until a formal trust policy and stronger
+native-call controls are in place.
+
+## Script state migration
+
+A script can opt into hot-reload state migration by returning a JSON-compatible
+value from save_state(self) and implementing restore_state(self, state) in
+the replacement source. ScriptInstance::reload_with_state runs both hooks
+under the VM's normal instruction and elapsed-time budgets, limits serialized
+migration data to 1 MiB, and commits the replacement only after restore succeeds.
+ScriptHost::reload_with_state preserves the attachment ID, entity/world binding,
+component and prefab registries, and pause state, then starts the replacement.
+Missing hooks are permitted and correspond to JSON null/no restoration.
+The ordinary reload methods intentionally create fresh script-table state.
+
+ScriptHost::reload_many_with_state prepares every replacement VM and migration
+before swapping any attachment. A batch migration failure leaves all original
+instances attached (in Shutdown state) so the complete batch can be retried;
+replacement start failures are reported as diagnostics after the batch swap.

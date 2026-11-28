@@ -50,9 +50,9 @@ fn same_swapchain_identity(left: &(Arc<()>, u64), right: &(Arc<()>, u64)) -> boo
     Arc::ptr_eq(&left.0, &right.0) && left.1 == right.1
 }
 
-struct FrameSlot<'device> {
-    fence: Arc<VulkanFence<'device>>,
-    image_available: VulkanSemaphore<'device>,
+struct FrameSlot {
+    fence: Arc<VulkanFence>,
+    image_available: VulkanSemaphore,
     submission_live: Arc<AtomicBool>,
 }
 
@@ -60,14 +60,14 @@ struct FrameSlot<'device> {
 ///
 /// A submission guard must be waited or dropped before its frame slot can be recycled. This
 /// requirement prevents a fence from being reset while an older guard still refers to it.
-pub struct VulkanFrameScheduler<'device> {
-    device: &'device VulkanDevice,
-    slots: Vec<FrameSlot<'device>>,
+pub struct VulkanFrameScheduler {
+    device: Arc<VulkanDevice>,
+    slots: Vec<FrameSlot>,
     current_frame: usize,
     image_tracker: SwapchainImageTracker,
     // Presentation wait semaphores are per swapchain image. A graphics fence does not prove
     // that the presentation engine has consumed a semaphore passed to queue_present.
-    render_finished: Vec<VulkanSemaphore<'device>>,
+    render_finished: Vec<VulkanSemaphore>,
     swapchain_identity: Option<(Arc<()>, u64)>,
     pending_acquire: Option<(u32, bool)>,
     pending_swapchain: Option<(Arc<()>, u64)>,
@@ -75,9 +75,9 @@ pub struct VulkanFrameScheduler<'device> {
 }
 
 /// Outcome of beginning a frame.
-pub enum FrameStart<'scheduler, 'swapchain, 'device> {
+pub enum FrameStart<'scheduler, 'swapchain> {
     /// A swapchain image is acquired and ready for command recording/submission.
-    Ready(FrameTicket<'scheduler, 'swapchain, 'device>),
+    Ready(FrameTicket<'scheduler, 'swapchain>),
     /// The acquire operation reported an out-of-date swapchain; recreate it and retry.
     OutOfDate,
     /// The current frame fence did not signal before the supplied timeout.
@@ -91,27 +91,24 @@ pub enum FrameStart<'scheduler, 'swapchain, 'device> {
 /// Keep the ticket until `submit_and_present` succeeds. Dropping it without submission preserves
 /// the pending acquisition so the same image-available semaphore is not signaled a second time.
 #[must_use = "an acquired frame ticket must be submitted and presented before acquiring another frame"]
-pub struct FrameTicket<'scheduler, 'swapchain, 'device> {
-    scheduler: &'scheduler mut VulkanFrameScheduler<'device>,
-    swapchain: &'swapchain VulkanSwapchain<'device>,
+pub struct FrameTicket<'scheduler, 'swapchain> {
+    scheduler: &'scheduler mut VulkanFrameScheduler,
+    swapchain: &'swapchain VulkanSwapchain,
     image_index: u32,
     suboptimal: bool,
 }
 
-impl<'device> VulkanFrameScheduler<'device> {
+impl VulkanFrameScheduler {
     /// Creates a scheduler with reusable synchronization objects for each frame slot.
-    pub fn new(
-        device: &'device VulkanDevice,
-        frames_in_flight: usize,
-    ) -> Result<Self, VulkanError> {
+    pub fn new(device: Arc<VulkanDevice>, frames_in_flight: usize) -> Result<Self, VulkanError> {
         if frames_in_flight == 0 {
             return Err(VulkanError::InvalidFrameSchedulerConfig);
         }
         let mut slots = Vec::with_capacity(frames_in_flight);
         for _ in 0..frames_in_flight {
             slots.push(FrameSlot {
-                fence: Arc::new(VulkanFence::new(device, FenceConfig { signaled: true })?),
-                image_available: VulkanSemaphore::new(device)?,
+                fence: Arc::new(VulkanFence::new(&device, FenceConfig { signaled: true })?),
+                image_available: VulkanSemaphore::new(&device)?,
                 submission_live: Arc::new(AtomicBool::new(false)),
             });
         }
@@ -147,13 +144,13 @@ impl<'device> VulkanFrameScheduler<'device> {
     /// signaled acquire semaphore and an acquired image without a cancellation operation.
     pub fn begin_frame<'scheduler, 'swapchain>(
         &'scheduler mut self,
-        swapchain: &'swapchain VulkanSwapchain<'device>,
+        swapchain: &'swapchain VulkanSwapchain,
         timeout_nanoseconds: u64,
-    ) -> Result<FrameStart<'scheduler, 'swapchain, 'device>, VulkanError> {
+    ) -> Result<FrameStart<'scheduler, 'swapchain>, VulkanError> {
         if self.poisoned {
             return Err(VulkanError::FrameSchedulerPoisoned);
         }
-        if !swapchain.belongs_to(self.device) {
+        if !swapchain.belongs_to(&self.device) {
             return Err(VulkanError::FrameSwapchainDeviceMismatch);
         }
         let swapchain_identity = swapchain.identity()?;
@@ -176,7 +173,7 @@ impl<'device> VulkanFrameScheduler<'device> {
             self.device.wait_idle()?;
             let mut render_finished = Vec::with_capacity(swapchain.image_count());
             for _ in 0..swapchain.image_count() {
-                render_finished.push(VulkanSemaphore::new(self.device)?);
+                render_finished.push(VulkanSemaphore::new(&self.device)?);
             }
             self.render_finished = render_finished;
             self.image_tracker.reset(swapchain.image_count());
@@ -248,7 +245,7 @@ impl<'device> VulkanFrameScheduler<'device> {
     }
 }
 
-impl<'scheduler, 'swapchain, 'device> FrameTicket<'scheduler, 'swapchain, 'device> {
+impl<'scheduler, 'swapchain> FrameTicket<'scheduler, 'swapchain> {
     /// Returns the acquired swapchain image index.
     #[must_use]
     pub const fn image_index(&self) -> u32 {
@@ -266,12 +263,12 @@ impl<'scheduler, 'swapchain, 'device> FrameTicket<'scheduler, 'swapchain, 'devic
     /// The returned submission guard retains all command resources. It must be waited or dropped
     /// before this frame slot can be reused. A successful queue submission advances the ring even
     /// when presentation reports out-of-date, because the frame's fence is now associated with work.
-    pub fn submit_and_present<'recording, 'pool>(
+    pub fn submit_and_present<'device, 'recording, 'pool>(
         self,
         queue: &VulkanQueue<'device>,
         executable: ExecutableCommandBuffer<'recording, 'pool, 'device>,
     ) -> Result<(PresentResult, VulkanSubmission<'recording, 'pool, 'device>), VulkanError> {
-        if !queue.belongs_to(self.scheduler.device) {
+        if !queue.belongs_to(&self.scheduler.device) {
             return Err(VulkanError::FrameSwapchainDeviceMismatch);
         }
         let current_swapchain_identity = self.swapchain.identity()?;
@@ -312,7 +309,7 @@ impl<'scheduler, 'swapchain, 'device> FrameTicket<'scheduler, 'swapchain, 'devic
             ) {
                 Ok(submission) => submission,
                 Err(error) => {
-                    match VulkanFence::new(self.scheduler.device, FenceConfig { signaled: true }) {
+                    match VulkanFence::new(&self.scheduler.device, FenceConfig { signaled: true }) {
                         Ok(replacement) => slot.fence = Arc::new(replacement),
                         Err(_) => self.scheduler.poisoned = true,
                     }

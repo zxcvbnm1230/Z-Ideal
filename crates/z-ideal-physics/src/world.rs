@@ -9,7 +9,8 @@ use boxddd::{
     BodyDefBuilder, BodyType as Box3dBodyType, BoxHull, ContactEvents as Box3dContactEvents,
     Foundation, FoundationConfig, Pos, Quat as Box3dQuat, QueryFilter,
     SensorEvents as Box3dSensorEvents, ShapeCastInput, ShapeDef, ShapeId as Box3dShapeId,
-    ShapeProxy, Sphere, StallThreshold, Vec3 as Box3dVec3, World as Box3dWorld,
+    ShapeProxy, Sphere, StallThreshold, Transform as Box3dTransform, Vec3 as Box3dVec3,
+    WeldJointDef, World as Box3dWorld,
 };
 use z_ideal_math::{Quat, Vec3};
 
@@ -104,6 +105,15 @@ pub enum PhysicsError {
     /// The world has exhausted the representable body slot index range.
     #[error("physics body slot capacity is exhausted")]
     BodyCapacityExceeded,
+    /// A weld-joint descriptor contains invalid values or references the same body twice.
+    #[error("weld-joint descriptor is invalid")]
+    InvalidJoint,
+    /// A joint handle is stale or belongs to a different physics world.
+    #[error("physics joint handle is stale or belongs to another world")]
+    StaleJointHandle,
+    /// The world has exhausted the representable joint slot index range.
+    #[error("physics joint slot capacity is exhausted")]
+    JointCapacityExceeded,
     /// An event or query referenced a shape not owned by this adapter.
     #[error("Box3D returned an unmapped shape identifier")]
     UnmappedShape,
@@ -172,7 +182,7 @@ impl Default for RigidBodyDesc {
 }
 
 impl RigidBodyDesc {
-    fn validate(self) -> Result<(), PhysicsError> {
+    pub(crate) fn validate(self) -> Result<(), PhysicsError> {
         let rotation_length = self.rotation.length_squared();
         if !self.position.is_finite()
             || !self.linear_velocity.is_finite()
@@ -256,7 +266,7 @@ impl ColliderDesc {
         }
     }
 
-    fn validate(self) -> Result<(), PhysicsError> {
+    pub(crate) fn validate(self) -> Result<(), PhysicsError> {
         let valid_shape = match self.shape {
             ColliderShape::Sphere { radius } => radius.is_finite() && radius > 0.0,
             ColliderShape::Box { half_extents } => {
@@ -283,6 +293,107 @@ pub struct PhysicsBodyHandle {
     world_id: u64,
     index: u32,
     generation: u32,
+}
+
+/// A body-local frame used as one side of a joint constraint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicsJointFrame {
+    /// Frame origin relative to its rigid body, in engine length units.
+    pub position: Vec3,
+    /// Frame orientation relative to its rigid body.
+    pub rotation: Quat,
+}
+
+impl Default for PhysicsJointFrame {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        }
+    }
+}
+
+impl PhysicsJointFrame {
+    fn validate(self) -> Result<(), PhysicsError> {
+        if !self.position.is_finite()
+            || !self.rotation.is_finite()
+            || self.rotation.length_squared() <= f32::EPSILON
+        {
+            return Err(PhysicsError::InvalidJoint);
+        }
+        Ok(())
+    }
+
+    fn to_box3d(self) -> Box3dTransform {
+        Box3dTransform::new(to_box3d_vec3(self.position), to_box3d_quat(self.rotation))
+    }
+}
+
+/// Configuration for a weld joint between two rigid bodies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicsWeldJointDesc {
+    /// Constraint frame expressed in body A's local space.
+    pub local_frame_a: PhysicsJointFrame,
+    /// Constraint frame expressed in body B's local space.
+    pub local_frame_b: PhysicsJointFrame,
+    /// Linear constraint frequency in hertz; zero requests maximum stiffness.
+    pub linear_hertz: f32,
+    /// Dimensionless linear damping ratio.
+    pub linear_damping_ratio: f32,
+    /// Angular constraint frequency in hertz; zero requests maximum stiffness.
+    pub angular_hertz: f32,
+    /// Dimensionless angular damping ratio.
+    pub angular_damping_ratio: f32,
+    /// Whether the connected bodies may still collide with each other.
+    pub collide_connected: bool,
+}
+
+impl Default for PhysicsWeldJointDesc {
+    fn default() -> Self {
+        Self {
+            local_frame_a: PhysicsJointFrame::default(),
+            local_frame_b: PhysicsJointFrame::default(),
+            linear_hertz: 0.0,
+            linear_damping_ratio: 0.0,
+            angular_hertz: 0.0,
+            angular_damping_ratio: 0.0,
+            collide_connected: false,
+        }
+    }
+}
+
+impl PhysicsWeldJointDesc {
+    fn validate(self) -> Result<(), PhysicsError> {
+        self.local_frame_a.validate()?;
+        self.local_frame_b.validate()?;
+        if [
+            self.linear_hertz,
+            self.linear_damping_ratio,
+            self.angular_hertz,
+            self.angular_damping_ratio,
+        ]
+        .into_iter()
+        .any(|value| !value.is_finite() || value < 0.0)
+        {
+            return Err(PhysicsError::InvalidJoint);
+        }
+        Ok(())
+    }
+}
+
+/// World-unique, generation-checked joint handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PhysicsJointHandle {
+    world_id: u64,
+    index: u32,
+    generation: u32,
+}
+
+struct JointSlot {
+    generation: u32,
+    native: Option<boxddd::JointId>,
+    body_a: PhysicsBodyHandle,
+    body_b: PhysicsBodyHandle,
 }
 
 /// A ray cast query in world space. Translation is the displacement from the
@@ -480,6 +591,8 @@ pub struct PhysicsWorld {
     native: Box3dWorld,
     bodies: Vec<BodySlot>,
     free_slots: Vec<u32>,
+    joints: Vec<JointSlot>,
+    free_joint_slots: Vec<u32>,
     retired_shapes: Vec<(Box3dShapeId, PhysicsBodyHandle)>,
     events: Vec<PhysicsEvent>,
 }
@@ -505,6 +618,8 @@ impl PhysicsWorld {
             native,
             bodies: Vec::new(),
             free_slots: Vec::new(),
+            joints: Vec::new(),
+            free_joint_slots: Vec::new(),
             retired_shapes: Vec::new(),
             events: Vec::new(),
         })
@@ -523,6 +638,87 @@ impl PhysicsWorld {
             .iter()
             .filter(|slot| slot.native.is_some())
             .count()
+    }
+
+    /// Returns the number of live joints.
+    #[must_use]
+    pub fn joint_count(&self) -> usize {
+        self.joints
+            .iter()
+            .filter(|slot| slot.native.is_some())
+            .count()
+    }
+
+    /// Creates a weld joint between two live bodies.
+    ///
+    /// Local frames are relative to each body's origin. Destroying either body
+    /// automatically invalidates every attached joint handle.
+    pub fn create_weld_joint(
+        &mut self,
+        body_a: PhysicsBodyHandle,
+        body_b: PhysicsBodyHandle,
+        desc: PhysicsWeldJointDesc,
+    ) -> Result<PhysicsJointHandle, PhysicsError> {
+        desc.validate()?;
+        if body_a == body_b {
+            return Err(PhysicsError::InvalidJoint);
+        }
+        if self.free_joint_slots.is_empty() && self.joints.len() >= u32::MAX as usize {
+            return Err(PhysicsError::JointCapacityExceeded);
+        }
+        let native_a = self.native_body(body_a)?;
+        let native_b = self.native_body(body_b)?;
+        let definition = WeldJointDef::new(native_a, native_b)
+            .local_frame_a(desc.local_frame_a.to_box3d())
+            .local_frame_b(desc.local_frame_b.to_box3d())
+            .linear_tuning(desc.linear_hertz, desc.linear_damping_ratio)
+            .angular_tuning(desc.angular_hertz, desc.angular_damping_ratio)
+            .collide_connected(desc.collide_connected);
+        let native = self.native.create_weld_joint(definition)?;
+        let (index, generation) = if let Some(index) = self.free_joint_slots.pop() {
+            let slot = &mut self.joints[index as usize];
+            debug_assert!(slot.native.is_none());
+            slot.native = Some(native);
+            slot.body_a = body_a;
+            slot.body_b = body_b;
+            (index, slot.generation)
+        } else {
+            let index = u32::try_from(self.joints.len())
+                .map_err(|_| PhysicsError::JointCapacityExceeded)?;
+            self.joints.push(JointSlot {
+                generation: 1,
+                native: Some(native),
+                body_a,
+                body_b,
+            });
+            (index, 1)
+        };
+        Ok(PhysicsJointHandle {
+            world_id: self.world_id,
+            index,
+            generation,
+        })
+    }
+
+    /// Returns the generation-safe body handles connected by a joint.
+    pub fn joint_bodies(
+        &self,
+        handle: PhysicsJointHandle,
+    ) -> Result<(PhysicsBodyHandle, PhysicsBodyHandle), PhysicsError> {
+        let slot = self.joint_slot(handle)?;
+        Ok((slot.body_a, slot.body_b))
+    }
+
+    /// Destroys a joint and optionally wakes both connected bodies.
+    pub fn destroy_joint(
+        &mut self,
+        handle: PhysicsJointHandle,
+        wake_attached: bool,
+    ) -> Result<(), PhysicsError> {
+        let native = self.native_joint(handle)?;
+        self.native.destroy_joint(native, wake_attached)?;
+        self.retire_joint_slot(handle.index);
+        Ok(())
     }
 
     /// Replaces world gravity.
@@ -593,6 +789,18 @@ impl PhysicsWorld {
     pub fn destroy_body(&mut self, handle: PhysicsBodyHandle) -> Result<(), PhysicsError> {
         let native = self.native_body(handle)?;
         self.native.destroy_body(native)?;
+        let attached_joints: Vec<_> = self
+            .joints
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                (slot.native.is_some() && (slot.body_a == handle || slot.body_b == handle))
+                    .then_some(index as u32)
+            })
+            .collect();
+        for joint_index in attached_joints {
+            self.retire_joint_slot(joint_index);
+        }
         let slot = &mut self.bodies[handle.index as usize];
         if let Some(shape) = slot.shape.take() {
             self.retired_shapes.push((shape, handle));
@@ -876,6 +1084,31 @@ impl PhysicsWorld {
             .iter()
             .find_map(|(retired, handle)| (*retired == shape).then_some(*handle))
             .ok_or(PhysicsError::UnmappedShape)
+    }
+
+    fn joint_slot(&self, handle: PhysicsJointHandle) -> Result<&JointSlot, PhysicsError> {
+        if handle.world_id != self.world_id {
+            return Err(PhysicsError::StaleJointHandle);
+        }
+        self.joints
+            .get(handle.index as usize)
+            .filter(|slot| slot.generation == handle.generation && slot.native.is_some())
+            .ok_or(PhysicsError::StaleJointHandle)
+    }
+
+    fn native_joint(&self, handle: PhysicsJointHandle) -> Result<boxddd::JointId, PhysicsError> {
+        self.joint_slot(handle)?
+            .native
+            .ok_or(PhysicsError::StaleJointHandle)
+    }
+
+    fn retire_joint_slot(&mut self, index: u32) {
+        let slot = &mut self.joints[index as usize];
+        slot.native = None;
+        if let Some(next_generation) = slot.generation.checked_add(1) {
+            slot.generation = next_generation;
+            self.free_joint_slots.push(index);
+        }
     }
 
     fn native_body(&self, handle: PhysicsBodyHandle) -> Result<boxddd::BodyId, PhysicsError> {
@@ -1564,6 +1797,246 @@ mod world_configuration_tests {
             .expect("body");
         assert_eq!(world.body_count(), 1);
         world.destroy_body(body).expect("destroy");
+        assert_eq!(world.body_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod weld_joint_tests {
+    use super::*;
+
+    fn make_world() -> PhysicsWorld {
+        PhysicsWorld::new(PhysicsWorldConfig {
+            gravity: Vec3::ZERO,
+            ..PhysicsWorldConfig::default()
+        })
+        .expect("world")
+    }
+
+    fn body(world: &mut PhysicsWorld, x: f32) -> PhysicsBodyHandle {
+        world
+            .create_body(
+                RigidBodyDesc {
+                    position: Vec3::new(x, 0.0, 0.0),
+                    ..RigidBodyDesc::default()
+                },
+                ColliderDesc::sphere(0.5),
+            )
+            .expect("body")
+    }
+
+    #[test]
+    fn weld_joint_tracks_connected_bodies_and_can_be_destroyed() {
+        let mut physics = make_world();
+        let body_a = body(&mut physics, 0.0);
+        let body_b = body(&mut physics, 2.0);
+        let joint = physics
+            .create_weld_joint(body_a, body_b, PhysicsWeldJointDesc::default())
+            .expect("weld joint");
+        assert_eq!(physics.joint_count(), 1);
+        assert_eq!(
+            physics.joint_bodies(joint).expect("joint bodies"),
+            (body_a, body_b)
+        );
+        physics.destroy_joint(joint, true).expect("destroy joint");
+        assert_eq!(physics.joint_count(), 0);
+        assert!(matches!(
+            physics.joint_bodies(joint),
+            Err(PhysicsError::StaleJointHandle)
+        ));
+        assert!(matches!(
+            physics.destroy_joint(joint, true),
+            Err(PhysicsError::StaleJointHandle)
+        ));
+    }
+
+    #[test]
+    fn weld_joint_rejects_same_body_and_invalid_descriptors() {
+        let mut physics = make_world();
+        let body_a = body(&mut physics, 0.0);
+        assert!(matches!(
+            physics.create_weld_joint(body_a, body_a, PhysicsWeldJointDesc::default()),
+            Err(PhysicsError::InvalidJoint)
+        ));
+        let body_b = body(&mut physics, 2.0);
+        let invalid = PhysicsWeldJointDesc {
+            linear_hertz: f32::NAN,
+            ..PhysicsWeldJointDesc::default()
+        };
+        assert!(matches!(
+            physics.create_weld_joint(body_a, body_b, invalid),
+            Err(PhysicsError::InvalidJoint)
+        ));
+        let invalid_frame = PhysicsWeldJointDesc {
+            local_frame_a: PhysicsJointFrame {
+                rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+                ..PhysicsJointFrame::default()
+            },
+            ..PhysicsWeldJointDesc::default()
+        };
+        assert!(matches!(
+            physics.create_weld_joint(body_a, body_b, invalid_frame),
+            Err(PhysicsError::InvalidJoint)
+        ));
+        assert_eq!(physics.joint_count(), 0);
+    }
+
+    #[test]
+    fn weld_joint_rejects_stale_and_cross_world_body_handles() {
+        let mut first = make_world();
+        let mut second = make_world();
+        let first_body = body(&mut first, 0.0);
+        let second_body = body(&mut second, 2.0);
+        assert!(matches!(
+            first.create_weld_joint(first_body, second_body, PhysicsWeldJointDesc::default()),
+            Err(PhysicsError::StaleBodyHandle)
+        ));
+        first.destroy_body(first_body).expect("destroy body");
+        let replacement = body(&mut first, 3.0);
+        assert!(matches!(
+            first.create_weld_joint(first_body, replacement, PhysicsWeldJointDesc::default()),
+            Err(PhysicsError::StaleBodyHandle)
+        ));
+    }
+
+    #[test]
+    fn destroying_either_body_invalidates_attached_joint_handles() {
+        let mut physics = make_world();
+        let body_a = body(&mut physics, 0.0);
+        let body_b = body(&mut physics, 2.0);
+        let joint = physics
+            .create_weld_joint(body_a, body_b, PhysicsWeldJointDesc::default())
+            .expect("joint");
+        physics
+            .destroy_body(body_b)
+            .expect("destroy connected body");
+        assert_eq!(physics.joint_count(), 0);
+        assert!(matches!(
+            physics.joint_bodies(joint),
+            Err(PhysicsError::StaleJointHandle)
+        ));
+    }
+
+    #[test]
+    fn reused_joint_slots_advance_generation_and_world_identity_is_checked() {
+        let mut physics = make_world();
+        let body_a = body(&mut physics, 0.0);
+        let body_b = body(&mut physics, 2.0);
+        let first = physics
+            .create_weld_joint(body_a, body_b, PhysicsWeldJointDesc::default())
+            .expect("first joint");
+        physics.destroy_joint(first, false).expect("destroy first");
+        let second = physics
+            .create_weld_joint(body_a, body_b, PhysicsWeldJointDesc::default())
+            .expect("second joint");
+        assert_ne!(first, second);
+        assert!(matches!(
+            physics.joint_bodies(first),
+            Err(PhysicsError::StaleJointHandle)
+        ));
+        assert_eq!(
+            physics.joint_bodies(second).expect("second bodies"),
+            (body_a, body_b)
+        );
+        let other = make_world();
+        assert!(matches!(
+            other.joint_bodies(second),
+            Err(PhysicsError::StaleJointHandle)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod descriptor_validation_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn world_config_validation_covers_each_independent_constraint() {
+        for config in [
+            PhysicsWorldConfig {
+                length_units_per_meter: 0.0,
+                ..PhysicsWorldConfig::default()
+            },
+            PhysicsWorldConfig {
+                length_units_per_meter: f32::INFINITY,
+                ..PhysicsWorldConfig::default()
+            },
+            PhysicsWorldConfig {
+                fixed_step: Duration::ZERO,
+                ..PhysicsWorldConfig::default()
+            },
+            PhysicsWorldConfig {
+                solver_substeps: 0,
+                ..PhysicsWorldConfig::default()
+            },
+            PhysicsWorldConfig {
+                solver_substeps: i32::MAX as u32 + 1,
+                ..PhysicsWorldConfig::default()
+            },
+        ] {
+            assert!(
+                config.validate().is_err(),
+                "invalid config accepted: {config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_and_collider_descriptor_validation_rejects_invalid_fields() {
+        let mut world = PhysicsWorld::new(PhysicsWorldConfig::default()).expect("world");
+        for body in [
+            RigidBodyDesc {
+                rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+                ..RigidBodyDesc::default()
+            },
+            RigidBodyDesc {
+                linear_velocity: Vec3::splat(f32::NAN),
+                ..RigidBodyDesc::default()
+            },
+            RigidBodyDesc {
+                gravity_scale: f32::INFINITY,
+                ..RigidBodyDesc::default()
+            },
+            RigidBodyDesc {
+                linear_damping: -0.1,
+                ..RigidBodyDesc::default()
+            },
+            RigidBodyDesc {
+                angular_damping: f32::NAN,
+                ..RigidBodyDesc::default()
+            },
+        ] {
+            assert!(matches!(
+                world.create_body(body, ColliderDesc::sphere(0.5)),
+                Err(PhysicsError::InvalidRigidBody)
+            ));
+        }
+
+        for collider in [
+            ColliderDesc {
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::new(1.0, 0.0, 1.0),
+                },
+                ..ColliderDesc::cuboid(Vec3::ONE)
+            },
+            ColliderDesc {
+                density: -1.0,
+                ..ColliderDesc::sphere(0.5)
+            },
+            ColliderDesc {
+                friction: f32::NAN,
+                ..ColliderDesc::sphere(0.5)
+            },
+            ColliderDesc {
+                restitution: -0.1,
+                ..ColliderDesc::sphere(0.5)
+            },
+        ] {
+            assert!(matches!(
+                world.create_body(RigidBodyDesc::default(), collider),
+                Err(PhysicsError::InvalidCollider)
+            ));
+        }
         assert_eq!(world.body_count(), 0);
     }
 }

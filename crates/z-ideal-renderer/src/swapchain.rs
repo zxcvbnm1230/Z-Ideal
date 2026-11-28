@@ -46,8 +46,8 @@ pub enum PresentResult {
     OutOfDate,
 }
 
-struct SwapchainResources<'a> {
-    device: &'a ash::Device,
+struct SwapchainResources {
+    device: Arc<VulkanDevice>,
     loader: ash::khr::swapchain::Device,
     handle: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -58,12 +58,12 @@ struct SwapchainResources<'a> {
     present_mode: vk::PresentModeKHR,
 }
 
-impl Drop for SwapchainResources<'_> {
+impl Drop for SwapchainResources {
     fn drop(&mut self) {
         // SAFETY: This owner destroys every view before the swapchain that owns its images.
         unsafe {
             for view in self.image_views.drain(..) {
-                self.device.destroy_image_view(view, None);
+                self.device.handle.destroy_image_view(view, None);
             }
             self.loader.destroy_swapchain(self.handle, None);
         }
@@ -74,17 +74,17 @@ impl Drop for SwapchainResources<'_> {
 ///
 /// The window used to create the surface must remain alive for this value's lifetime.
 /// The owner must externally synchronize queue access and provide semaphores/fences.
-pub struct VulkanSwapchain<'a> {
-    _device: &'a VulkanDevice,
-    _surface: &'a VulkanSurface,
+pub struct VulkanSwapchain {
+    _device: Arc<VulkanDevice>,
+    _surface: Arc<VulkanSurface>,
     loader: ash::khr::swapchain::Device,
     config: SwapchainConfig,
     identity_token: Arc<()>,
     generation: u64,
-    resources: Option<SwapchainResources<'a>>,
+    resources: Option<SwapchainResources>,
 }
 
-impl Drop for VulkanSwapchain<'_> {
+impl Drop for VulkanSwapchain {
     fn drop(&mut self) {
         if let Err(error) = self._device.wait_idle() {
             tracing::warn!(
@@ -96,11 +96,11 @@ impl Drop for VulkanSwapchain<'_> {
     }
 }
 
-impl<'a> VulkanSwapchain<'a> {
+impl VulkanSwapchain {
     /// Creates a swapchain for the current drawable window extent.
     pub fn new(
-        device: &'a VulkanDevice,
-        surface: &'a VulkanSurface,
+        device: Arc<VulkanDevice>,
+        surface: Arc<VulkanSurface>,
         window_extent: [u32; 2],
         config: SwapchainConfig,
     ) -> Result<Self, VulkanError> {
@@ -117,8 +117,8 @@ impl<'a> VulkanSwapchain<'a> {
         }
         let loader = ash::khr::swapchain::Device::new(&device._instance.handle, &device.handle);
         let resources = create_resources(
-            device,
-            surface,
+            Arc::clone(&device),
+            &surface,
             &loader,
             window_extent,
             config,
@@ -153,8 +153,8 @@ impl<'a> VulkanSwapchain<'a> {
             .as_ref()
             .map_or(vk::SwapchainKHR::null(), |resources| resources.handle);
         match create_resources(
-            self._device,
-            self._surface,
+            Arc::clone(&self._device),
+            &self._surface,
             &self.loader,
             window_extent,
             self.config,
@@ -178,7 +178,7 @@ impl<'a> VulkanSwapchain<'a> {
     }
 
     pub(crate) fn belongs_to(&self, device: &crate::VulkanDevice) -> bool {
-        std::ptr::eq(self._device, device)
+        std::ptr::eq(self._device.as_ref(), device)
     }
 
     pub(crate) fn image_count(&self) -> usize {
@@ -324,19 +324,20 @@ impl<'a> VulkanSwapchain<'a> {
     }
 }
 
-fn create_resources<'a>(
-    device: &'a VulkanDevice,
+fn create_resources(
+    device: Arc<VulkanDevice>,
     surface: &VulkanSurface,
     loader: &ash::khr::swapchain::Device,
     window_extent: [u32; 2],
     config: SwapchainConfig,
     old_swapchain: vk::SwapchainKHR,
-) -> Result<SwapchainResources<'a>, VulkanError> {
+) -> Result<SwapchainResources, VulkanError> {
     if window_extent[0] == 0 || window_extent[1] == 0 {
         return Err(VulkanError::ZeroExtent);
     }
+    let device_ref = device.as_ref();
 
-    let capabilities = surface.capabilities(device.physical_device)?;
+    let capabilities = surface.capabilities(device_ref.physical_device)?;
     if !capabilities
         .supported_usage_flags
         .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
@@ -344,9 +345,9 @@ fn create_resources<'a>(
         return Err(VulkanError::UnsupportedSurfaceUsage);
     }
 
-    let formats = surface.formats(device.physical_device)?;
+    let formats = surface.formats(device_ref.physical_device)?;
     let surface_format = choose_surface_format(&formats).ok_or(VulkanError::NoSurfaceFormats)?;
-    let present_modes = surface.present_modes(device.physical_device)?;
+    let present_modes = surface.present_modes(device_ref.physical_device)?;
     let present_mode =
         choose_present_mode(&present_modes, config.vsync).ok_or(VulkanError::NoPresentModes)?;
 
@@ -374,9 +375,9 @@ fn create_resources<'a>(
     } else {
         requested_image_count
     };
-    let mut queue_family_indices = vec![device.graphics_queue_family];
-    if device.present_queue_family != device.graphics_queue_family {
-        queue_family_indices.push(device.present_queue_family);
+    let mut queue_family_indices = vec![device_ref.graphics_queue_family];
+    if device_ref.present_queue_family != device_ref.graphics_queue_family {
+        queue_family_indices.push(device_ref.present_queue_family);
     }
     let sharing_mode = if queue_family_indices.len() > 1 {
         vk::SharingMode::CONCURRENT
@@ -432,13 +433,13 @@ fn create_resources<'a>(
                 layer_count: 1,
             });
         // SAFETY: The image is owned by the live swapchain and the view range is one color mip/layer.
-        match unsafe { device.handle.create_image_view(&view_info, None) } {
+        match unsafe { device_ref.handle.create_image_view(&view_info, None) } {
             Ok(view) => image_views.push(view),
             Err(error) => {
                 // SAFETY: All views created so far and the swapchain are uniquely owned here.
                 unsafe {
                     for view in image_views.drain(..) {
-                        device.handle.destroy_image_view(view, None);
+                        device_ref.handle.destroy_image_view(view, None);
                     }
                     loader.destroy_swapchain(handle, None);
                 }
@@ -448,8 +449,8 @@ fn create_resources<'a>(
     }
 
     Ok(SwapchainResources {
-        device: &device.handle,
-        loader: ash::khr::swapchain::Device::new(&device._instance.handle, &device.handle),
+        device: Arc::clone(&device),
+        loader: ash::khr::swapchain::Device::new(&device._instance.handle, &device_ref.handle),
         handle,
         images,
         image_views,

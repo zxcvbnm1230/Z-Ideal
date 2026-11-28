@@ -45,23 +45,25 @@ pub struct GltfMaterialTextureBinding {
 
 /// Owns uploaded GPU primitives and pins their imported CPU assets.
 ///
-/// The resources borrow the Vulkan device and must be dropped before that device.
-/// This adapter does not create a pipeline or render pass; callers bind their
-/// compatible pipeline and own viewport, scissor, and submission policy.
-pub struct VulkanSceneMeshes<'device> {
+/// Each uploaded buffer retains shared ownership of the logical Vulkan device, so
+/// this adapter can be stored as persistent runtime state without borrowing the
+/// stack frame that created it. This adapter does not create a pipeline or render
+/// pass; callers bind their compatible pipeline and own viewport, scissor, and
+/// submission policy.
+pub struct VulkanSceneMeshes {
     assets: BTreeMap<AssetUri, AssetHandle<GltfImport>>,
-    meshes: BTreeMap<PrimitiveKey, MeshGpu<'device>>,
+    meshes: BTreeMap<PrimitiveKey, MeshGpu>,
     primitive_counts: BTreeMap<MeshKey, usize>,
 }
 
-impl<'device> VulkanSceneMeshes<'device> {
+impl VulkanSceneMeshes {
     /// Resolves every distinct mesh referenced by the snapshot and uploads its primitives.
     ///
     /// Asset IDs use the `Mesh` kind and the URI stored in each ECS mesh instance.
     /// Construction is transactional: if resolution or any primitive upload fails,
     /// already-created temporary GPU resources are dropped and no partial adapter is returned.
     pub fn upload(
-        device: &'device VulkanDevice,
+        device: &VulkanDevice,
         cache: &AssetCache<GltfImport>,
         snapshot: &RenderSceneSnapshot,
     ) -> Result<Self, VulkanSceneMeshesError> {
@@ -140,7 +142,7 @@ impl<'device> VulkanSceneMeshes<'device> {
     /// Call this before beginning the render pass that will consume these meshes.
     /// Vulkan does not permit this ordinary pipeline barrier inside a render pass.
     /// It is safe to call once per command buffer before the first use of these resources.
-    pub fn record_upload_barriers<'recording, 'pool>(
+    pub fn record_upload_barriers<'device, 'recording, 'pool>(
         &'recording self,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
     ) -> Result<(), VulkanSceneMeshesError> {
@@ -181,7 +183,7 @@ impl<'device> VulkanSceneMeshes<'device> {
     /// before calling this method.
     ///
     /// Returns the number of indexed primitive draws recorded.
-    pub fn record_draws<'recording, 'pool>(
+    pub fn record_draws<'device, 'recording, 'pool>(
         &'recording self,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
@@ -194,7 +196,7 @@ impl<'device> VulkanSceneMeshes<'device> {
     ///
     /// This is used by depth-only passes whose vertex shader needs only MVP and does
     /// not consume world-space model data. The caller binds a compatible pipeline.
-    pub fn record_shadow_draws<'recording, 'pool>(
+    pub fn record_shadow_draws<'device, 'recording, 'pool>(
         &'recording self,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
@@ -243,7 +245,7 @@ impl<'device> VulkanSceneMeshes<'device> {
     /// The callback receives the optional imported material pinned by this adapter and can
     /// update/bind its descriptor set for the current primitive. Returning a Vulkan error
     /// aborts recording immediately; the caller must discard the incomplete command buffer.
-    pub fn record_draws_with_materials<'recording, 'pool, F>(
+    pub fn record_draws_with_materials<'device, 'recording, 'pool, F>(
         &'recording self,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
@@ -313,7 +315,7 @@ impl<'device> VulkanSceneMeshes<'device> {
     /// The caller binds the scene descriptor set before invoking this method and
     /// binds each material descriptor set in the callback. Transparent instances
     /// must be ordered back-to-front by the caller; this adapter preserves snapshot order.
-    pub fn record_pbr_draws_with_materials<'recording, 'pool, 'layouts, F>(
+    pub fn record_pbr_draws_with_materials<'device, 'recording, 'pool, 'layouts, F>(
         &'recording self,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,

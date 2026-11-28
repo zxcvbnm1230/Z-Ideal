@@ -18,7 +18,7 @@ Camera selection is explicit when multiple cameras exist. Extraction rejects mis
 
 ## Vulkan scene mesh adapter
 
-`VulkanSceneMeshes::upload` resolves the distinct `(AssetUri, mesh_index)` references in a snapshot against an `AssetCache<GltfImport>`, using the stable `AssetKind::Mesh` identity. It uploads every primitive in each referenced imported mesh through `MeshGpu`. Missing assets, missing or ambiguous mesh indices, empty meshes, and unsupported/malformed primitives are returned as explicit errors; partial GPU allocations are dropped if construction fails.
+`VulkanSceneMeshes::upload` resolves the distinct `(AssetUri, mesh_index)` references in a snapshot against an `AssetCache<GltfImport>`, using the stable `AssetKind::Mesh` identity. It uploads every primitive in each referenced imported mesh through `MeshGpu`. Each GPU buffer retains shared ownership of its logical Vulkan device, so the completed scene-mesh adapter is persistent runtime state and does not borrow the device owner's stack frame. Missing assets, missing or ambiguous mesh indices, empty meshes, and unsupported/malformed primitives are returned as explicit errors; partial GPU allocations are dropped if construction fails.
 
 The adapter retains strong `AssetHandle<GltfImport>` values for the imported assets and owns the resulting `MeshGpu` resources. It borrows the Vulkan device, so it must be dropped before that device. Call `record_upload_barriers` while recording commands outside the consuming render pass; Vulkan does not permit this ordinary barrier inside a render pass. Then bind a compatible graphics pipeline inside the render pass and call `record_draws` to draw every primitive for each snapshot instance using the snapshot view-projection matrix and each instance's model matrix. `record_draws_with_materials` adds a per-primitive callback with the pinned optional `ImportedMaterial`, allowing callers to bind the appropriate material descriptors immediately before each draw.
 
@@ -35,6 +35,35 @@ compile_gltf_pbr_shaders compiles and reflects the checked-in GLSL pair. The fra
 Mesh upload now carries UV0, UV1, normals, and tangents. Missing normals are generated from indexed triangle faces. Missing tangents are generated from positions and UV0, including mirrored-UV handedness; when the normal texture selects UV1 the PBR shader derives its tangent frame from screen-space derivatives. Only UV0 and UV1 are supported; TEXCOORD_2+ and KHR_texture_transform are explicitly unsupported. The current PBR lighting model supports one directional light, up to four caller-ordered point or spot lights, an optional constant ambient fill term, and image-based lighting from diffuse irradiance and GGX-prefiltered specular cube maps. Point and spot lights use an explicit finite range, inverse-square attenuation with a smooth range fade, and spot cone smoothstep between outer and inner cosine thresholds. The four-light bound makes per-fragment work deterministic and bounded. Diffuse IBL divides the stored hemispherical irradiance integral by PI; specular IBL samples the roughness-selected mip and uses an analytic split-sum approximation rather than a BRDF integration LUT. Environment intensity and maximum specular LOD are explicit scene-uniform values. Point/spot shadow maps, cascades, and clustered/multiple-light evaluation beyond the four explicit local lights are not implemented. Screen-space AO is evaluated by the separate compute pass and can be composed into ambient/IBL lighting. Non-core glTF material extensions (clearcoat, transmission, sheen, volume, specular extensions) are not implemented.
 
 The PBR Vulkan regression imports the checked-in five-slot sample, creates semantic GPU textures and neutral fallbacks, writes two distinct metallic-roughness material descriptor sets and the scene descriptor, uploads diffuse irradiance and GGX specular mips, records a directional shadow depth pass and fixed 0.5 AO input, renders two side-by-side material variants under one directional, one point, and one spot light, creates the four-variant runtime PBR renderer, records indexed scene draws with directional PCF and AO enabled, reads back a lit pixel and a clear pixel, compares the full 32x32 RGBA8 result against `tests/fixtures/pbr_reference.rgba8` (exact alpha, 16/255 per-channel tolerance, at most 16 outlier pixels), and checks Khronos validation diagnostics. The golden exercises directional PCF and the PBR screen-space AO sampling path with a fixed AO input. The separate HDR/tone-map regression continues to validate imported base-color rendering and deterministic pixel readback. VulkanHdrColorTarget provides a validated floating-point attachment/sampled image; render-pass/framebuffer setup and the tone-mapping pass remain caller-owned.
+
+
+## Physics and Lua runtime simulation
+
+`RuntimeSimulation` owns the ECS world, `PhysicsScene`, fixed-step
+accumulator and `ScriptHost`. The physics and runtime fixed-step durations must
+match at construction. Each frame synchronizes scene physics state, runs
+script fixed updates at the fixed-step boundary, advances physics, writes back
+dynamic transforms and dispatches physics events; variable script updates run
+once per frame. The returned `RuntimeFrameReport` includes fixed-step counts,
+interpolation alpha, dropped time, physics events and source-aware script
+diagnostics. Script callback failures are logged and reported without
+preventing unrelated scripts from updating.
+
+Script attachments can be created from imported assets or a verified cooked
+`RuntimeScriptPackage`. Scene-driven attachments use the versioned
+`z-ideal.runtime.script_set` component, whose ordered logical URIs are
+synchronized against the mounted package. Replacing or unmounting a package
+shuts down and detaches its managed scripts before changing the active package;
+direct host attachments are preserved. ScriptSet changes are observed during
+runtime frame synchronization. Newly requested package assets are verified,
+loaded and batch-attached before stale attachments are shut down. The batch
+validates all target entities, VM states, world bindings and attachment IDs
+before inserting any new attachment. If an old script's shutdown fails, the
+new set remains recorded and attached while the old set is retained for retry;
+subsequent synchronization does not duplicate the new attachments. Missing or
+corrupt new references leave the previous set untouched. File watching, automatic
+recooking, editor play-mode controls and editor diagnostics presentation remain
+editor/tooling responsibilities and are not implemented by this runtime crate.
 
 ## Vulkan regression coverage
 
@@ -55,3 +84,19 @@ compile_shadow_shaders compiles the depth-only vertex/fragment shader pair. Vulk
 `compile_ssao_shader` compiles the deterministic 8x8 compute shader. `VulkanSsaoRenderer` dispatches an eight-direction, depth-reconstructed SSAO estimator into a caller-owned `R32_SFLOAT` storage image. `SsaoParameters` supplies a column-major inverse Vulkan projection matrix, pixel/world sample radii, depth bias, intensity, and exact input/output extent. `write_ssao_descriptors` validates the depth sampler/view, storage output view, uniform buffer, and descriptor layout, and returns a resource lease. The dispatch transitions the output from `GENERAL` to `SHADER_READ_ONLY_OPTIMAL` for a fragment-stage consumer; callers transition it back to `GENERAL` before reuse. The depth input must already be in `DEPTH_STENCIL_READ_ONLY_OPTIMAL`. If compute and graphics use different queue families, callers must perform the required queue-family ownership transfers for the depth and output images. The PBR scene descriptor accepts the AO output at set 1 binding 4; the scene uniform's final shadow parameter controls AO strength in the range 0..=1.
 
 The ignored `vulkan_ssao` integration test renders a synthetic depth discontinuity, dispatches SSAO on a compute-capable Vulkan queue, reads the output back, verifies that the occluder produces measurable AO while all values remain finite and in [0,1], and checks Khronos validation diagnostics. Run it with `cargo test -p z-ideal-runtime --all-features --test vulkan_ssao -- --ignored --nocapture` on a Vulkan host.
+
+## Attached script reload
+
+RuntimeSimulation exposes reload_script and reload_script_with_state for
+existing ScriptHost attachment IDs. State-preserving reload uses optional
+save_state(self) and restore_state(self, state) hooks, retains the attachment
+ID and entity/world binding, carries registered component/prefab APIs and
+pause state into the replacement, and starts the new VM before succeeding.
+The package-generation mount path currently remains a separate operation and
+does not yet migrate every ScriptSet-managed attachment as one transaction.
+
+Package generation replacement uses RuntimeSimulation::mount_script_package_with_state.
+It verifies/loads all currently attached ScriptSet assets first, then asks
+ScriptHost to prepare every VM/state migration before swapping the group.
+A failed migration keeps the old package mounted and old attachments present
+in Shutdown state for retry; successful replacement preserves attachment IDs.

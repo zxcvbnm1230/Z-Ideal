@@ -220,6 +220,38 @@ impl PhysicsScene {
                 .get::<Collider>(entity)
                 .ok_or(SceneWorldError::StaleEntity(entity))?;
             let scaled_collider = scale_collider(collider, collider_scale, entity)?;
+            // Validate complete native descriptors before changing existing bodies.
+            let body_desc = RigidBodyDesc {
+                body_type: match rigid_body.body_type {
+                    RigidBodyType::Static => PhysicsBodyType::Static,
+                    RigidBodyType::Kinematic => PhysicsBodyType::Kinematic,
+                    RigidBodyType::Dynamic => PhysicsBodyType::Dynamic,
+                },
+                position: world_position,
+                rotation: world_rotation,
+                linear_velocity: rigid_body.linear_velocity,
+                gravity_scale: rigid_body.gravity_scale,
+                linear_damping: rigid_body.linear_damping,
+                angular_damping: rigid_body.angular_damping,
+                allow_sleep: rigid_body.allow_sleep,
+                bullet: rigid_body.bullet,
+            };
+            body_desc.validate()?;
+            let collider_desc = ColliderDesc {
+                shape: match scaled_collider {
+                    SceneColliderShape::Sphere { radius } => ColliderShape::Sphere { radius },
+                    SceneColliderShape::Box { half_extents } => ColliderShape::Box { half_extents },
+                },
+                density: collider.density,
+                friction: collider.friction,
+                restitution: collider.restitution,
+                sensor: collider.sensor,
+                contact_events: collider.contact_events,
+                sensor_events: collider.sensor_events,
+                category_bits: collider.category_bits,
+                mask_bits: collider.mask_bits,
+            };
+            collider_desc.validate()?;
             desired.push((
                 entity,
                 world_position,
@@ -227,7 +259,8 @@ impl PhysicsScene {
                 collider_scale,
                 rigid_body,
                 collider,
-                scaled_collider,
+                body_desc,
+                collider_desc,
             ));
         }
         let active_entities: Vec<_> = desired.iter().map(|(entity, ..)| *entity).collect();
@@ -254,7 +287,8 @@ impl PhysicsScene {
             collider_scale,
             rigid_body,
             collider,
-            scaled_collider,
+            body_desc,
+            collider_desc,
         ) in desired
         {
             let existing_binding = self.bindings.get(&entity).copied();
@@ -278,40 +312,15 @@ impl PhysicsScene {
             };
 
             if !self.bindings.contains_key(&entity) {
-                let (position, rotation, linear_velocity) = preserved_state.map_or(
-                    (world_position, world_rotation, rigid_body.linear_velocity),
-                    |state| (state.position, state.rotation, state.linear_velocity),
-                );
-                let body_desc = RigidBodyDesc {
-                    body_type: match rigid_body.body_type {
-                        RigidBodyType::Static => PhysicsBodyType::Static,
-                        RigidBodyType::Kinematic => PhysicsBodyType::Kinematic,
-                        RigidBodyType::Dynamic => PhysicsBodyType::Dynamic,
-                    },
-                    position,
-                    rotation,
-                    linear_velocity,
-                    gravity_scale: rigid_body.gravity_scale,
-                    linear_damping: rigid_body.linear_damping,
-                    angular_damping: rigid_body.angular_damping,
-                    allow_sleep: rigid_body.allow_sleep,
-                    bullet: rigid_body.bullet,
-                };
-                let collider_desc = ColliderDesc {
-                    shape: match scaled_collider {
-                        SceneColliderShape::Sphere { radius } => ColliderShape::Sphere { radius },
-                        SceneColliderShape::Box { half_extents } => {
-                            ColliderShape::Box { half_extents }
-                        }
-                    },
-                    density: collider.density,
-                    friction: collider.friction,
-                    restitution: collider.restitution,
-                    sensor: collider.sensor,
-                    contact_events: collider.contact_events,
-                    sensor_events: collider.sensor_events,
-                    category_bits: collider.category_bits,
-                    mask_bits: collider.mask_bits,
+                let body_desc = if let Some(state) = preserved_state {
+                    RigidBodyDesc {
+                        position: state.position,
+                        rotation: state.rotation,
+                        linear_velocity: state.linear_velocity,
+                        ..body_desc
+                    }
+                } else {
+                    body_desc
                 };
                 let handle = self.physics.create_body(body_desc, collider_desc)?;
                 self.bindings.insert(
@@ -1197,5 +1206,167 @@ mod scene_world_access_tests {
             .expect("set gravity");
         assert_eq!(scene.physics_world().config().gravity, Vec3::ZERO);
         assert_eq!(scene.body_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod public_api_error_tests {
+    use super::*;
+    use crate::{
+        ColliderDesc, PhysicsBodyType, PhysicsQueryShape, PhysicsRayCast, PhysicsShapeCast,
+        PhysicsShapeOverlap, RigidBodyDesc,
+    };
+
+    fn scene() -> PhysicsScene {
+        PhysicsScene::new(PhysicsWorldConfig {
+            gravity: Vec3::ZERO,
+            ..PhysicsWorldConfig::default()
+        })
+        .expect("physics scene")
+    }
+
+    #[test]
+    fn scene_queries_report_unmapped_bodies_instead_of_dropping_hits() {
+        let mut scene = scene();
+        scene
+            .physics_world_mut()
+            .create_body(
+                RigidBodyDesc {
+                    body_type: PhysicsBodyType::Static,
+                    ..RigidBodyDesc::default()
+                },
+                ColliderDesc::cuboid(Vec3::splat(0.5)),
+            )
+            .expect("unmapped body");
+
+        assert!(matches!(
+            scene.cast_ray(PhysicsRayCast::new(
+                Vec3::new(-2.0, 0.0, 0.0),
+                Vec3::new(4.0, 0.0, 0.0),
+            )),
+            Err(PhysicsSceneError::UnmappedBody(_))
+        ));
+        assert!(matches!(
+            scene.cast_shape(PhysicsShapeCast::new(
+                Vec3::new(-2.0, 0.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::new(4.0, 0.0, 0.0),
+                PhysicsQueryShape::Sphere { radius: 0.1 },
+            )),
+            Err(PhysicsSceneError::UnmappedBody(_))
+        ));
+        assert!(matches!(
+            scene.overlap_shape(PhysicsShapeOverlap::new(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                PhysicsQueryShape::Sphere { radius: 0.25 },
+            )),
+            Err(PhysicsSceneError::UnmappedBody(_))
+        ));
+    }
+
+    #[test]
+    fn scene_event_translation_reports_unmapped_physics_bodies() {
+        let mut scene = scene();
+        scene
+            .physics_world_mut()
+            .create_body(
+                RigidBodyDesc {
+                    body_type: PhysicsBodyType::Static,
+                    ..RigidBodyDesc::default()
+                },
+                ColliderDesc {
+                    contact_events: true,
+                    ..ColliderDesc::cuboid(Vec3::splat(0.5))
+                },
+            )
+            .expect("static body");
+        scene
+            .physics_world_mut()
+            .create_body(
+                RigidBodyDesc {
+                    position: Vec3::new(0.4, 0.0, 0.0),
+                    ..RigidBodyDesc::default()
+                },
+                ColliderDesc {
+                    contact_events: true,
+                    ..ColliderDesc::sphere(0.5)
+                },
+            )
+            .expect("dynamic body");
+
+        scene.step().expect("step physics");
+        assert!(matches!(
+            scene.events(),
+            Err(PhysicsSceneError::UnmappedBody(_))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod synchronization_preflight_tests {
+    use super::*;
+    use z_ideal_math::Transform;
+
+    fn scene() -> SceneWorld {
+        let mut scene = SceneWorld::new();
+        scene.register_component::<Transform>().expect("transform");
+        scene.register_component::<RigidBody>().expect("rigid body");
+        scene.register_component::<Collider>().expect("collider");
+        scene
+    }
+
+    fn add_body(scene: &mut SceneWorld) -> Entity {
+        let entity = scene.spawn().expect("entity");
+        scene.insert(entity, RigidBody::default()).expect("body");
+        scene
+            .insert(entity, Collider::sphere(0.5))
+            .expect("collider");
+        entity
+    }
+
+    #[test]
+    fn invalid_mutated_body_descriptor_does_not_remove_stale_native_bodies() {
+        let mut scene = scene();
+        let existing = add_body(&mut scene);
+        let invalid = add_body(&mut scene);
+        let mut physics = PhysicsScene::new(PhysicsWorldConfig::default()).expect("physics");
+        physics.synchronize(&mut scene).expect("initial sync");
+        assert_eq!(physics.body_count(), 2);
+
+        scene.remove::<Collider>(existing).expect("remove collider");
+        scene
+            .get_mut::<RigidBody>(invalid)
+            .expect("invalid body")
+            .gravity_scale = f32::NAN;
+
+        assert!(matches!(
+            physics.synchronize(&mut scene),
+            Err(PhysicsSceneError::Physics(PhysicsError::InvalidRigidBody))
+        ));
+        assert_eq!(physics.body_count(), 2);
+        assert_eq!(physics.physics_world().body_count(), 2);
+    }
+
+    #[test]
+    fn invalid_mutated_collider_descriptor_does_not_remove_stale_native_bodies() {
+        let mut scene = scene();
+        let existing = add_body(&mut scene);
+        let invalid = add_body(&mut scene);
+        let mut physics = PhysicsScene::new(PhysicsWorldConfig::default()).expect("physics");
+        physics.synchronize(&mut scene).expect("initial sync");
+
+        scene.remove::<Collider>(existing).expect("remove collider");
+        scene
+            .get_mut::<Collider>(invalid)
+            .expect("invalid collider")
+            .friction = f32::NAN;
+
+        assert!(matches!(
+            physics.synchronize(&mut scene),
+            Err(PhysicsSceneError::Physics(PhysicsError::InvalidCollider))
+        ));
+        assert_eq!(physics.body_count(), 2);
+        assert_eq!(physics.physics_world().body_count(), 2);
     }
 }

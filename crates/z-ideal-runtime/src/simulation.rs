@@ -8,7 +8,7 @@ use super::ScriptSet;
 use serde_json::{Value as JsonValue, json};
 use thiserror::Error;
 use z_ideal_assets::AssetUri;
-use z_ideal_math::Transform;
+use z_ideal_math::{PerspectiveCamera, Transform};
 use z_ideal_physics::{
     FixedStepAccumulator, FixedStepConfig, FixedStepError, PhysicsScene, PhysicsSceneError,
     PhysicsSceneEvent, PhysicsWorldConfig,
@@ -119,6 +119,9 @@ impl RuntimeSimulation {
         }
         let mut world = World::new();
         world.register_component::<Transform>()?;
+        world.register_component::<PerspectiveCamera>()?;
+        world.register_component::<super::GltfMeshInstance>()?;
+        world.register_component::<super::GltfNodeName>()?;
         world.register_component::<RigidBody>()?;
         world.register_component::<Collider>()?;
         world.register_component::<ScriptSet>()?;
@@ -182,6 +185,36 @@ impl RuntimeSimulation {
         Ok(self.scripts.attach(&self.world, entity, instance)?)
     }
 
+    /// Reloads an attached script with fresh script-table state.
+    ///
+    /// The script host preserves its attachment identity, world/entity binding,
+    /// registered components and prefabs, and pause state across the replacement.
+    pub fn reload_script(
+        &mut self,
+        id: ScriptId,
+        source: &str,
+        config: ScriptConfig,
+    ) -> Result<(), RuntimeSimulationError> {
+        self.scripts.reload(&mut self.world, id, source, config)?;
+        Ok(())
+    }
+
+    /// Reloads an attached script while migrating its JSON-compatible state.
+    ///
+    /// The old script's save_state and replacement's restore_state hooks run
+    /// under the normal VM execution budgets. The script is shut down before
+    /// migration and restarted after the replacement is committed.
+    pub fn reload_script_with_state(
+        &mut self,
+        id: ScriptId,
+        source: &str,
+        config: ScriptConfig,
+    ) -> Result<(), RuntimeSimulationError> {
+        self.scripts
+            .reload_with_state(&mut self.world, id, source, config)?;
+        Ok(())
+    }
+
     /// Loads a verified source asset from a cooked package and attaches it.
     ///
     /// The package manifest and every source file are verified when the package
@@ -205,9 +238,56 @@ impl RuntimeSimulation {
         &mut self,
         package: super::RuntimeScriptPackage,
     ) -> Result<(), RuntimeSimulationError> {
-        self.detach_package_attachments()?;
+        self.mount_script_package_with_state(package).map(|_| ())
+    }
+
+    /// Replaces a mounted package and migrates every existing package-managed
+    /// attachment as one prepared batch.
+    ///
+    /// All candidate assets are verified and loaded before old instances are shut
+    /// down. ScriptHost then prepares every replacement VM and state migration
+    /// before committing any replacement. If preparation fails, the old package
+    /// remains mounted and all old attachments remain present in Shutdown state,
+    /// allowing a corrected package to be retried. Start failures after the batch
+    /// swap are returned as diagnostics; the new package remains mounted.
+    pub fn mount_script_package_with_state(
+        &mut self,
+        package: super::RuntimeScriptPackage,
+    ) -> Result<Vec<z_ideal_scripting::ScriptDiagnostic>, RuntimeSimulationError> {
+        let mut attachments: Vec<_> = self
+            .package_attachments
+            .iter()
+            .filter_map(|((entity, uri), id)| {
+                self.world
+                    .is_alive(*entity)
+                    .then_some((*entity, uri.clone(), *id))
+            })
+            .collect();
+        attachments.sort_by(|(left_entity, left_uri, _), (right_entity, right_uri, _)| {
+            left_entity
+                .index()
+                .cmp(&right_entity.index())
+                .then_with(|| left_entity.generation().cmp(&right_entity.generation()))
+                .then_with(|| left_uri.cmp(right_uri))
+        });
+
+        let mut assets = Vec::with_capacity(attachments.len());
+        for (_, uri, _) in &attachments {
+            assets.push(package.load_asset(uri)?);
+        }
+        let replacements: Vec<_> = attachments
+            .iter()
+            .zip(&assets)
+            .map(|((_, _, id), asset)| (*id, asset.source()))
+            .collect();
+        let diagnostics = self.scripts.reload_many_with_state(
+            &mut self.world,
+            &replacements,
+            ScriptConfig::default(),
+        )?;
         self.script_package = Some(package);
-        Ok(())
+        log_script_diagnostics(&diagnostics);
+        Ok(diagnostics)
     }
 
     /// Unmounts the package after orderly shutdown of its managed attachments.
@@ -258,6 +338,27 @@ impl RuntimeSimulation {
             }
         }
 
+        // Resolve and verify every newly requested asset before detaching any
+        // currently running attachment. A missing/corrupt package entry must
+        // not partially apply a ScriptSet edit.
+        let mut pending_assets = Vec::new();
+        for (entity, uri) in &desired {
+            if self
+                .package_attachments
+                .get(&(*entity, uri.clone()))
+                .is_some_and(|id| self.scripts.attached_entity(*id) == Some(*entity))
+            {
+                continue;
+            }
+            let package = self.script_package.as_ref().ok_or_else(|| {
+                RuntimeSimulationError::MissingScriptPackage {
+                    entity: *entity,
+                    uri: uri.clone(),
+                }
+            })?;
+            pending_assets.push(((*entity, uri.clone()), package.load_asset(uri)?));
+        }
+
         let stale: Vec<_> = self
             .package_attachments
             .keys()
@@ -272,6 +373,28 @@ impl RuntimeSimulation {
                 .then_with(|| left_entity.generation().cmp(&right_entity.generation()))
                 .then_with(|| left_uri.cmp(right_uri))
         });
+        // Prepare and attach the entire new set before retiring the previous
+        // set. ScriptHost validates all entities, VM states, world bindings and
+        // attachment IDs before inserting any of these instances.
+        let mut pending_instances = Vec::with_capacity(pending_assets.len());
+        let mut pending_keys = Vec::with_capacity(pending_assets.len());
+        for (key, asset) in pending_assets {
+            let mut instance = ScriptInstance::load_asset(&asset, ScriptConfig::default())?;
+            instance.register_component::<Transform>()?;
+            instance.register_component::<RigidBody>()?;
+            instance.register_component::<Collider>()?;
+            let entity = key.0;
+            pending_keys.push(key);
+            pending_instances.push((entity, instance));
+        }
+        let ids = self.scripts.attach_many(&self.world, pending_instances)?;
+        for ((entity, uri), id) in pending_keys.into_iter().zip(ids) {
+            self.package_attachments.insert((entity, uri), id);
+        }
+
+        // If shutdown of an old attachment fails, the new set remains fully
+        // attached and recorded. A later synchronization retries retirement
+        // without duplicating the new attachments.
         for key in stale {
             if let Some(id) = self.package_attachments.get(&key).copied() {
                 let (entity, _) = &key;
@@ -280,27 +403,6 @@ impl RuntimeSimulation {
                 }
                 self.package_attachments.remove(&key);
             }
-        }
-
-        for (entity, uri) in desired {
-            if let Some(id) = self
-                .package_attachments
-                .get(&(entity, uri.clone()))
-                .copied()
-                && self.scripts.attached_entity(id) == Some(entity)
-            {
-                continue;
-            }
-            self.package_attachments.remove(&(entity, uri.clone()));
-            let package = self.script_package.as_ref().ok_or_else(|| {
-                RuntimeSimulationError::MissingScriptPackage {
-                    entity,
-                    uri: uri.clone(),
-                }
-            })?;
-            let asset = package.load_asset(&uri)?;
-            let id = self.attach_script_asset(entity, &asset, ScriptConfig::default())?;
-            self.package_attachments.insert((entity, uri), id);
         }
         Ok(())
     }
@@ -463,7 +565,7 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
     use std::time::Duration;
-    use z_ideal_math::Vec3;
+    use z_ideal_math::{PerspectiveCamera, Vec3};
     use z_ideal_scene::{Component, RigidBodyType};
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -512,6 +614,139 @@ mod tests {
             .register_component::<Counter>()
             .expect("register script component");
         script
+    }
+
+    #[test]
+    fn runtime_simulation_reloads_attached_scripts_with_state_and_keeps_component_bindings() {
+        let mut simulation = RuntimeSimulation::new(RuntimeSimulationConfig::default())
+            .expect("create runtime simulation");
+        let entity = simulation.world_mut().spawn().expect("spawn script entity");
+        simulation
+            .world_mut()
+            .register_component::<Counter>()
+            .expect("register test counter");
+        simulation
+            .world_mut()
+            .insert(entity, Counter { value: 0 })
+            .expect("insert test counter");
+
+        let mut instance = ScriptInstance::load(
+            "runtime-reload.lua",
+            r#"
+                return {
+                    start = function(self) self.value = 3 end,
+                    update = function(self, dt, engine)
+                        self.value = self.value + 1
+                        engine.components.set(engine.entity, "test.runtime_simulation_counter", { value = self.value })
+                    end,
+                    save_state = function(self) return { value = self.value } end
+                }
+            "#,
+            ScriptConfig::default(),
+        )
+        .expect("load original script");
+        instance
+            .register_component::<Counter>()
+            .expect("register script component");
+        let id = simulation
+            .attach_script_instance(entity, instance)
+            .expect("attach script");
+        let first = simulation
+            .advance(Duration::ZERO)
+            .expect("run original script");
+        assert!(first.script_diagnostics.is_empty());
+        assert_eq!(
+            simulation.world().get::<Counter>(entity),
+            Some(&Counter { value: 4 })
+        );
+
+        simulation
+            .reload_script_with_state(
+                id,
+                r#"
+                    return {
+                        restore_state = function(self, state) self.value = state.value end,
+                        update = function(self, dt, engine)
+                            self.value = self.value + 1
+                            engine.components.set(engine.entity, "test.runtime_simulation_counter", { value = self.value })
+                        end
+                    }
+                "#,
+                ScriptConfig::default(),
+            )
+            .expect("reload script with state");
+        let second = simulation
+            .advance(Duration::ZERO)
+            .expect("run replacement script");
+        assert!(second.script_diagnostics.is_empty());
+        assert_eq!(
+            simulation.world().get::<Counter>(entity),
+            Some(&Counter { value: 5 })
+        );
+    }
+
+    #[test]
+    fn runtime_world_registers_builtin_camera_and_gltf_scene_components() {
+        let mut source = RuntimeSimulation::new(RuntimeSimulationConfig::default())
+            .expect("create source simulation");
+        let entity = source.world_mut().spawn().expect("spawn camera node");
+        source
+            .world_mut()
+            .insert(
+                entity,
+                PerspectiveCamera::new(1.0, 16.0 / 9.0, 0.1, 100.0).expect("valid camera"),
+            )
+            .expect("insert camera");
+        source
+            .world_mut()
+            .insert(
+                entity,
+                super::super::GltfNodeName {
+                    value: "camera-node".to_owned(),
+                },
+            )
+            .expect("insert glTF node name");
+        source
+            .world_mut()
+            .insert(
+                entity,
+                super::super::GltfMeshInstance {
+                    source_uri: AssetUri::new("models/scene.gltf").expect("asset URI"),
+                    mesh_index: 2,
+                    source_node_index: 4,
+                },
+            )
+            .expect("insert glTF mesh reference");
+
+        let document = source.world().to_scene_json().expect("serialize scene");
+        let mut restored = RuntimeSimulation::new(RuntimeSimulationConfig::default())
+            .expect("create restored simulation");
+        restored
+            .world_mut()
+            .load_scene_json(&document)
+            .expect("load packaged scene document");
+        let restored_entity = restored.world().entities()[0];
+        assert_eq!(
+            restored
+                .world()
+                .get::<super::super::GltfNodeName>(restored_entity),
+            Some(&super::super::GltfNodeName {
+                value: "camera-node".to_owned(),
+            })
+        );
+        assert_eq!(
+            restored
+                .world()
+                .get::<super::super::GltfMeshInstance>(restored_entity)
+                .map(|instance| (instance.mesh_index, instance.source_node_index)),
+            Some((2, 4))
+        );
+        assert!(
+            restored
+                .world()
+                .get::<PerspectiveCamera>(restored_entity)
+                .is_some()
+        );
     }
 
     #[test]
@@ -984,6 +1219,7 @@ mod scene_script_attachment_tests {
         sync::atomic::{AtomicU64, Ordering},
     };
     use z_ideal_assets::{AssetUri, ScriptBuildPipeline};
+    use z_ideal_scripting::ScriptState;
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -1027,6 +1263,102 @@ mod scene_script_attachment_tests {
             .cook(&source, &package)
             .expect("cook package");
         RuntimeScriptPackage::open(package).expect("open package")
+    }
+
+    #[test]
+    fn package_generation_swap_migrates_scene_script_state_as_a_batch() {
+        let tree = TestTree::new();
+        let make_package = |name: &str, source_text: &str| {
+            let source = tree.0.join(format!("source-{name}"));
+            fs::create_dir_all(&source).expect("create package source");
+            fs::write(source.join("actor.lua"), source_text).expect("write package script");
+            let output = tree.0.join(format!("package-{name}"));
+            ScriptBuildPipeline::default()
+                .cook(&source, &output)
+                .expect("cook package");
+            RuntimeScriptPackage::open(output).expect("open package")
+        };
+        let first_package = make_package(
+            "first",
+            r#"
+                return {
+                    start = function(self) self.value = 41 end,
+                    save_state = function(self) return { value = self.value } end,
+                    update = function(self) assert(self.value == 41) end
+                }
+            "#,
+        );
+        let rejected_package = make_package(
+            "rejected",
+            "return { restore_state = function() error('migration refused') end }",
+        );
+        let replacement_package = make_package(
+            "replacement",
+            r#"
+                return {
+                    restore_state = function(self, state) self.value = state.value end,
+                    update = function(self) assert(self.value == 41) end
+                }
+            "#,
+        );
+
+        let mut simulation = simulation();
+        simulation
+            .mount_script_package(first_package)
+            .expect("mount first package");
+        let entity = simulation.world_mut().spawn().expect("spawn owner");
+        simulation
+            .world_mut()
+            .insert(
+                entity,
+                ScriptSet::new(vec![ScriptReference::new(
+                    AssetUri::new("actor.lua").expect("URI"),
+                )])
+                .expect("script set"),
+            )
+            .expect("insert ScriptSet");
+        let first_frame = simulation
+            .advance(Duration::ZERO)
+            .expect("start first script");
+        assert!(first_frame.script_diagnostics.is_empty());
+        let original_id = *simulation
+            .package_attachments
+            .values()
+            .next()
+            .expect("package attachment");
+
+        assert!(matches!(
+            simulation.mount_script_package_with_state(rejected_package),
+            Err(RuntimeSimulationError::Script(ScriptHostError::Script(
+                ScriptError::Execution {
+                    phase: z_ideal_scripting::ScriptPhase::Reload,
+                    ..
+                }
+            )))
+        ));
+        assert_eq!(simulation.scripts().len(), 1);
+        assert_eq!(
+            simulation.scripts().script_state(original_id),
+            Some(ScriptState::Shutdown)
+        );
+
+        let diagnostics = simulation
+            .mount_script_package_with_state(replacement_package)
+            .expect("retry with valid replacement package");
+        assert!(diagnostics.is_empty());
+        assert_eq!(simulation.scripts().len(), 1);
+        assert_eq!(
+            simulation.package_attachments.values().copied().next(),
+            Some(original_id)
+        );
+        assert_eq!(
+            simulation.scripts().script_state(original_id),
+            Some(ScriptState::Started)
+        );
+        let replacement_frame = simulation
+            .advance(Duration::ZERO)
+            .expect("run replacement script");
+        assert!(replacement_frame.script_diagnostics.is_empty());
     }
 
     #[test]
@@ -1076,6 +1408,164 @@ mod scene_script_attachment_tests {
         assert!(detached.script_diagnostics.is_empty());
         assert!(simulation.scripts().is_empty());
         assert_eq!(simulation.world().entities(), vec![entity]);
+    }
+
+    #[test]
+    fn failed_old_script_shutdown_keeps_new_set_attached_without_duplicating_it() {
+        let tree = TestTree::new();
+        let source = tree.0.join("source-shutdown-failure");
+        fs::create_dir_all(&source).expect("create package source");
+        fs::write(
+            source.join("old.lua"),
+            "return { shutdown = function() error('intentional shutdown failure') end }",
+        )
+        .expect("write old script");
+        fs::write(source.join("new.lua"), "return { update = function() end }")
+            .expect("write new script");
+        let package_path = tree.0.join("package-shutdown-failure");
+        ScriptBuildPipeline::default()
+            .cook(&source, &package_path)
+            .expect("cook package");
+        let mut simulation = simulation();
+        simulation
+            .mount_script_package(RuntimeScriptPackage::open(package_path).expect("open package"))
+            .expect("mount package");
+        let entity = simulation.world_mut().spawn().expect("spawn owner");
+        let make_set = |uri: &str| {
+            ScriptSet::new(vec![ScriptReference::new(AssetUri::new(uri).expect("URI"))])
+                .expect("script set")
+        };
+        simulation
+            .world_mut()
+            .insert(entity, make_set("old.lua"))
+            .expect("insert old set");
+        simulation
+            .advance(Duration::ZERO)
+            .expect("attach old script");
+        simulation
+            .world_mut()
+            .insert(entity, make_set("new.lua"))
+            .expect("replace script set");
+
+        assert!(matches!(
+            simulation.advance(Duration::ZERO),
+            Err(RuntimeSimulationError::Script(_))
+        ));
+        assert_eq!(simulation.scripts().len(), 2);
+        let old_key = (entity, AssetUri::new("old.lua").expect("URI"));
+        let new_key = (entity, AssetUri::new("new.lua").expect("URI"));
+        assert!(simulation.package_attachments.contains_key(&old_key));
+        let new_id = *simulation
+            .package_attachments
+            .get(&new_key)
+            .expect("new attachment recorded before old shutdown");
+
+        assert!(matches!(
+            simulation.advance(Duration::ZERO),
+            Err(RuntimeSimulationError::Script(_))
+        ));
+        assert_eq!(simulation.scripts().len(), 2);
+        assert_eq!(simulation.package_attachments.get(&new_key), Some(&new_id));
+    }
+
+    #[test]
+    fn invalid_new_script_source_does_not_detach_existing_script_attachment() {
+        let tree = TestTree::new();
+        let source = tree.0.join("source-invalid-lua");
+        fs::create_dir_all(&source).expect("create package source");
+        fs::write(
+            source.join("actor.lua"),
+            "return { update = function() end }",
+        )
+        .expect("write valid script");
+        fs::write(source.join("broken.lua"), "return { start = function(")
+            .expect("write invalid script");
+        let package_path = tree.0.join("package-invalid-lua");
+        ScriptBuildPipeline::default()
+            .cook(&source, &package_path)
+            .expect("cook package");
+        let mut simulation = simulation();
+        simulation
+            .mount_script_package(RuntimeScriptPackage::open(package_path).expect("open package"))
+            .expect("mount package");
+        let entity = simulation.world_mut().spawn().expect("spawn owner");
+        let make_set = |uri: &str| {
+            ScriptSet::new(vec![ScriptReference::new(AssetUri::new(uri).expect("URI"))])
+                .expect("script set")
+        };
+        simulation
+            .world_mut()
+            .insert(entity, make_set("actor.lua"))
+            .expect("insert initial ScriptSet");
+        simulation
+            .advance(Duration::ZERO)
+            .expect("attach initial script");
+        let old_key = (entity, AssetUri::new("actor.lua").expect("URI"));
+        let old_id = *simulation
+            .package_attachments
+            .get(&old_key)
+            .expect("old attachment");
+
+        simulation
+            .world_mut()
+            .insert(entity, make_set("broken.lua"))
+            .expect("replace ScriptSet");
+        assert!(matches!(
+            simulation.advance(Duration::ZERO),
+            Err(RuntimeSimulationError::ScriptLoad(_))
+        ));
+        assert_eq!(simulation.scripts().len(), 1);
+        assert_eq!(simulation.package_attachments.get(&old_key), Some(&old_id));
+        assert_eq!(simulation.scripts().attached_entity(old_id), Some(entity));
+    }
+
+    #[test]
+    fn missing_new_script_asset_does_not_detach_existing_script_attachment() {
+        let tree = TestTree::new();
+        let package = package(
+            &tree,
+            "return { start = function(self) self.started = true end }",
+        );
+        let mut simulation = simulation();
+        simulation
+            .mount_script_package(package)
+            .expect("mount package");
+        let entity = simulation.world_mut().spawn().expect("spawn owner");
+        let script_set = |uri: &str| {
+            ScriptSet::new(vec![ScriptReference::new(AssetUri::new(uri).expect("URI"))])
+                .expect("script set")
+        };
+        simulation
+            .world_mut()
+            .insert(entity, script_set("actor.lua"))
+            .expect("insert initial ScriptSet");
+        simulation
+            .advance(Duration::ZERO)
+            .expect("attach initial script");
+        let original_id = *simulation
+            .package_attachments
+            .get(&(entity, AssetUri::new("actor.lua").expect("URI")))
+            .expect("initial attachment");
+
+        simulation
+            .world_mut()
+            .insert(entity, script_set("missing.lua"))
+            .expect("replace ScriptSet");
+        assert!(matches!(
+            simulation.advance(Duration::ZERO),
+            Err(RuntimeSimulationError::ScriptPackage(_))
+        ));
+        assert_eq!(simulation.scripts().len(), 1);
+        assert_eq!(
+            simulation.scripts().attached_entity(original_id),
+            Some(entity)
+        );
+        assert_eq!(
+            simulation
+                .package_attachments
+                .get(&(entity, AssetUri::new("actor.lua").expect("URI"))),
+            Some(&original_id)
+        );
     }
 
     #[test]

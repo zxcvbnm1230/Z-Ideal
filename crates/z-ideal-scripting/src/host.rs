@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::Value as JsonValue;
 use z_ideal_scene::{Entity, World};
 
-use crate::{ScriptError, ScriptInstance, ScriptPhase, ScriptState};
+use crate::{ScriptConfig, ScriptError, ScriptInstance, ScriptPhase, ScriptState};
 
 /// Stable insertion-order identifier for one script attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -47,6 +47,9 @@ pub enum ScriptHostError {
     /// The requested attachment does not exist.
     #[error("script attachment {0:?} does not exist")]
     UnknownScript(ScriptId),
+    /// One attachment ID was supplied more than once in a batch reload.
+    #[error("script attachment {0:?} occurs more than once in a reload batch")]
+    DuplicateReloadScript(ScriptId),
     /// Script binding or shutdown failed.
     #[error(transparent)]
     Script(#[from] ScriptError),
@@ -105,6 +108,47 @@ impl ScriptHost {
         Ok(id)
     }
 
+    /// Attaches a batch of Loaded scripts after validating every entry.
+    ///
+    /// Entity liveness, lifecycle state, world binding, and the complete ID
+    /// range are checked before any attachment is inserted. The returned IDs
+    /// correspond to the input order. This prevents partial attachment when a
+    /// later batch entry is invalid.
+    pub fn attach_many(
+        &mut self,
+        world: &World,
+        instances: Vec<(Entity, ScriptInstance)>,
+    ) -> Result<Vec<ScriptId>, ScriptHostError> {
+        let count = u64::try_from(instances.len()).map_err(|_| ScriptHostError::IdExhausted)?;
+        let final_id = self
+            .next_id
+            .checked_add(count)
+            .ok_or(ScriptHostError::IdExhausted)?;
+
+        for (entity, instance) in &instances {
+            if !world.is_alive(*entity) {
+                return Err(ScriptHostError::StaleEntity(*entity));
+            }
+            if instance.state() != ScriptState::Loaded {
+                return Err(ScriptHostError::InvalidScriptState(instance.state()));
+            }
+            instance.validate_world_binding(world)?;
+        }
+
+        let mut ids = Vec::with_capacity(instances.len());
+        for (offset, (entity, mut instance)) in instances.into_iter().enumerate() {
+            instance.bind_entity(world, entity)?;
+            instance.set_paused(self.paused);
+            let id = ScriptId(
+                self.next_id + u64::try_from(offset).map_err(|_| ScriptHostError::IdExhausted)? + 1,
+            );
+            ids.push(id);
+            self.scripts.insert(id, AttachedScript { entity, instance });
+        }
+        self.next_id = final_id;
+        Ok(ids)
+    }
+
     /// Detaches one script after successful shutdown.
     ///
     /// If shutdown fails, the attachment is retained so the caller can inspect
@@ -119,6 +163,128 @@ impl ScriptHost {
         }
         self.scripts.remove(&id);
         Ok(())
+    }
+
+    /// Reloads one attached script with fresh script-table state.
+    ///
+    /// A Started instance is shut down first. Its attachment identity, entity/world
+    /// binding, component registry, prefab registry and pause state are preserved.
+    /// The replacement is started before this method succeeds. On shutdown, load,
+    /// or start failure the attachment remains present for inspection/retry.
+    pub fn reload(
+        &mut self,
+        world: &mut World,
+        id: ScriptId,
+        source: &str,
+        config: ScriptConfig,
+    ) -> Result<(), ScriptHostError> {
+        let attached = self
+            .scripts
+            .get_mut(&id)
+            .ok_or(ScriptHostError::UnknownScript(id))?;
+        if attached.instance.state() == ScriptState::Started {
+            attached.instance.shutdown_with_world(world)?;
+        }
+        attached.instance.reload(source, config)?;
+        attached.instance.start_with_world(world)?;
+        Ok(())
+    }
+
+    /// Reloads one attached script while migrating its JSON-compatible state.
+    ///
+    /// Migration uses save_state(self) on the old source and
+    /// restore_state(self, state) on the replacement. A failed migration leaves
+    /// the old, shutdown instance attached; a failed replacement start leaves the
+    /// replacement attached in Loaded state.
+    pub fn reload_with_state(
+        &mut self,
+        world: &mut World,
+        id: ScriptId,
+        source: &str,
+        config: ScriptConfig,
+    ) -> Result<(), ScriptHostError> {
+        let attached = self
+            .scripts
+            .get_mut(&id)
+            .ok_or(ScriptHostError::UnknownScript(id))?;
+        if attached.instance.state() == ScriptState::Started {
+            attached.instance.shutdown_with_world(world)?;
+        }
+        attached.instance.reload_with_state(source, config)?;
+        attached.instance.start_with_world(world)?;
+        Ok(())
+    }
+
+    /// Reloads several attached scripts as one prepared generation.
+    ///
+    /// All requested IDs and replacement states are validated first. Started old
+    /// instances are then shut down, every replacement VM is loaded and migrated,
+    /// and only after all migrations succeed are the attached instances swapped.
+    /// Thus a source/load/state-migration failure never leaves a partially replaced
+    /// batch. If shutdown fails, no replacement is committed. Replacement start
+    /// failures are returned as diagnostics after the complete batch has been swapped.
+    pub fn reload_many_with_state(
+        &mut self,
+        world: &mut World,
+        replacements: &[(ScriptId, &str)],
+        config: ScriptConfig,
+    ) -> Result<Vec<ScriptDiagnostic>, ScriptHostError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, _) in replacements {
+            if !seen.insert(*id) {
+                return Err(ScriptHostError::DuplicateReloadScript(*id));
+            }
+            if !self.scripts.contains_key(id) {
+                return Err(ScriptHostError::UnknownScript(*id));
+            }
+        }
+
+        for (id, _) in replacements {
+            let attached = self
+                .scripts
+                .get_mut(id)
+                .ok_or(ScriptHostError::UnknownScript(*id))?;
+            if attached.instance.state() == ScriptState::Started {
+                attached.instance.shutdown_with_world(world)?;
+            }
+        }
+
+        let mut prepared = Vec::with_capacity(replacements.len());
+        for (id, source) in replacements {
+            let attached = self
+                .scripts
+                .get(id)
+                .ok_or(ScriptHostError::UnknownScript(*id))?;
+            let instance = attached
+                .instance
+                .prepare_reload_with_state(source, config)?;
+            prepared.push((*id, instance));
+        }
+
+        for (id, instance) in prepared {
+            let attached = self
+                .scripts
+                .get_mut(&id)
+                .ok_or(ScriptHostError::UnknownScript(id))?;
+            attached.instance = instance;
+        }
+
+        let mut diagnostics = Vec::new();
+        for (id, _) in replacements {
+            let attached = self
+                .scripts
+                .get_mut(id)
+                .ok_or(ScriptHostError::UnknownScript(*id))?;
+            if let Err(error) = attached.instance.start_with_world(world) {
+                diagnostics.push(ScriptDiagnostic {
+                    script_id: *id,
+                    entity: attached.entity,
+                    phase: ScriptPhase::Start,
+                    message: error.to_string(),
+                });
+            }
+        }
+        Ok(diagnostics)
     }
 
     /// Returns the entity associated with an attachment.
@@ -351,6 +517,39 @@ mod tests {
     }
 
     #[test]
+    fn batch_attach_validates_every_entry_before_inserting_any_attachment() {
+        let (mut world, entities) = world_with_entities(1);
+        let stale = world.spawn().expect("spawn entity to despawn");
+        world.despawn(stale).expect("despawn stale entity");
+        let mut host = ScriptHost::new();
+        let result = host.attach_many(
+            &world,
+            vec![
+                (entities[0], script("return {}")),
+                (stale, script("return {}")),
+            ],
+        );
+        assert!(matches!(result, Err(ScriptHostError::StaleEntity(entity)) if entity == stale));
+        assert!(host.is_empty());
+
+        let ids = host
+            .attach_many(
+                &world,
+                vec![
+                    (entities[0], script("return {}")),
+                    (entities[0], script("return {}")),
+                ],
+            )
+            .expect("attach valid batch");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[1].get(), ids[0].get() + 1);
+        assert!(
+            ids.iter()
+                .all(|id| host.attached_entity(*id) == Some(entities[0]))
+        );
+    }
+
+    #[test]
     fn multiple_scripts_on_one_entity_run_in_attachment_order() {
         let (mut world, entities) = world_with_entities(1);
         let entity = entities[0];
@@ -417,6 +616,47 @@ mod tests {
     }
 
     #[test]
+    fn event_failure_is_diagnosed_without_blocking_later_attachments() {
+        let (mut world, entities) = world_with_entities(2);
+        let mut host = ScriptHost::new();
+        let failing_id = host
+            .attach(
+                &world,
+                entities[0],
+                script("return { on_event = function() error('expected event failure') end }"),
+            )
+            .expect("attach failing script");
+        host.attach(
+            &world,
+            entities[1],
+            script(r#"
+                return {
+                    on_event = function(self, name, payload, engine)
+                        engine.components.set(engine.entity, "test.script_host_counter", { value = 12 })
+                    end
+                }
+            "#),
+        )
+        .expect("attach working script");
+        assert!(host.start_all(&mut world).is_empty());
+
+        let diagnostics = host.dispatch_event_all(
+            &mut world,
+            "test-event",
+            &serde_json::json!({ "sequence": 1 }),
+        );
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].script_id, failing_id);
+        assert_eq!(diagnostics[0].phase, crate::ScriptPhase::Event);
+        assert!(diagnostics[0].message.contains("expected event failure"));
+        assert_eq!(
+            world.get::<Counter>(entities[1]),
+            Some(&Counter { value: 12 })
+        );
+        assert_eq!(host.len(), 2);
+    }
+
+    #[test]
     fn paused_host_suppresses_updates_but_still_dispatches_events() {
         let (mut world, entities) = world_with_entities(1);
         let entity = entities[0];
@@ -445,6 +685,197 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 8 }));
+    }
+
+    #[test]
+    fn scripts_attached_while_paused_inherit_pause_and_resume_together() {
+        let (mut world, entities) = world_with_entities(1);
+        let entity = entities[0];
+        let mut host = ScriptHost::new();
+        host.set_paused(true);
+        let id = host
+            .attach(
+                &world,
+                entity,
+                script(r#"
+                    return {
+                        fixed_update = function(self, dt, engine)
+                            engine.components.set(engine.entity, "test.script_host_counter", { value = 3 })
+                        end,
+                        update = function(self, dt, engine)
+                            engine.components.set(engine.entity, "test.script_host_counter", { value = 7 })
+                        end
+                    }
+                "#),
+            )
+            .expect("attach while paused");
+
+        assert!(host.is_paused());
+        assert!(host.start_all(&mut world).is_empty());
+        assert!(host.fixed_update_all(&mut world, 0.02).is_empty());
+        assert!(host.update_all(&mut world, 0.016).is_empty());
+        assert_eq!(host.script_state(id), Some(crate::ScriptState::Started));
+        assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 0 }));
+
+        host.set_paused(false);
+        assert!(!host.is_paused());
+        assert!(host.fixed_update_all(&mut world, 0.02).is_empty());
+        assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 3 }));
+        assert!(host.update_all(&mut world, 0.016).is_empty());
+        assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 7 }));
+    }
+
+    #[test]
+    fn batch_reload_rejects_duplicate_and_unknown_ids_before_shutdown() {
+        let (mut world, entities) = world_with_entities(1);
+        let mut host = ScriptHost::new();
+        let id = host
+            .attach(&world, entities[0], script("return {}"))
+            .expect("attach script");
+        assert!(host.start_all(&mut world).is_empty());
+
+        assert!(matches!(
+            host.reload_many_with_state(
+                &mut world,
+                &[(id, "return {}"), (id, "return {}")],
+                ScriptConfig::default()
+            ),
+            Err(ScriptHostError::DuplicateReloadScript(found)) if found == id
+        ));
+        assert!(matches!(
+            host.reload_many_with_state(
+                &mut world,
+                &[(ScriptId(u64::MAX), "return {}")],
+                ScriptConfig::default()
+            ),
+            Err(ScriptHostError::UnknownScript(found)) if found == ScriptId(u64::MAX)
+        ));
+        assert_eq!(host.script_state(id), Some(crate::ScriptState::Started));
+    }
+
+    #[test]
+    fn batch_reload_prepares_every_migration_before_replacing_any_attachment() {
+        let (mut world, entities) = world_with_entities(2);
+        let mut host = ScriptHost::new();
+        let first = script(
+            "return { start = function(self) self.value = 11 end, save_state = function(self) return { value = self.value } end }",
+        );
+        let second = script(
+            "return { start = function(self) self.value = 22 end, save_state = function(self) return { value = self.value } end }",
+        );
+        let first_id = host
+            .attach(&world, entities[0], first)
+            .expect("attach first");
+        let second_id = host
+            .attach(&world, entities[1], second)
+            .expect("attach second");
+        assert!(host.start_all(&mut world).is_empty());
+
+        let failed = host.reload_many_with_state(
+            &mut world,
+            &[
+                (
+                    first_id,
+                    "return { restore_state = function(self, state) self.value = state.value end }",
+                ),
+                (
+                    second_id,
+                    "return { restore_state = function() error('reject second migration') end }",
+                ),
+            ],
+            ScriptConfig::default(),
+        );
+        assert!(matches!(
+            failed,
+            Err(ScriptHostError::Script(crate::ScriptError::Execution {
+                phase: crate::ScriptPhase::Reload,
+                ..
+            }))
+        ));
+        assert_eq!(
+            host.script_state(first_id),
+            Some(crate::ScriptState::Shutdown)
+        );
+        assert_eq!(
+            host.script_state(second_id),
+            Some(crate::ScriptState::Shutdown)
+        );
+
+        let diagnostics = host
+            .reload_many_with_state(
+                &mut world,
+                &[
+                    (
+                        first_id,
+                        "return { restore_state = function(self, state) self.value = state.value end, update = function(self, dt, engine) engine.components.set(engine.entity, 'test.script_host_counter', { value = self.value }) end }",
+                    ),
+                    (
+                        second_id,
+                        "return { restore_state = function(self, state) self.value = state.value end, update = function(self, dt, engine) engine.components.set(engine.entity, 'test.script_host_counter', { value = self.value }) end }",
+                    ),
+                ],
+                ScriptConfig::default(),
+            )
+            .expect("retry complete batch");
+        assert!(diagnostics.is_empty());
+        assert!(host.update_all(&mut world, 0.016).is_empty());
+        assert_eq!(
+            world.get::<Counter>(entities[0]),
+            Some(&Counter { value: 11 })
+        );
+        assert_eq!(
+            world.get::<Counter>(entities[1]),
+            Some(&Counter { value: 22 })
+        );
+        assert_eq!(host.attached_entity(first_id), Some(entities[0]));
+        assert_eq!(host.attached_entity(second_id), Some(entities[1]));
+    }
+
+    #[test]
+    fn reload_with_state_preserves_attachment_identity_world_and_component_registry() {
+        let (mut world, entities) = world_with_entities(1);
+        let entity = entities[0];
+        let mut host = ScriptHost::new();
+        let instance = script(
+            r#"
+                return {
+                    start = function(self, engine)
+                        self.value = engine.components.get(engine.entity, "test.script_host_counter").value
+                    end,
+                    update = function(self, dt, engine) self.value = self.value + 5 end,
+                    save_state = function(self) return { value = self.value } end
+                }
+            "#,
+        );
+        let id = host.attach(&world, entity, instance).expect("attach");
+        assert!(host.start_all(&mut world).is_empty());
+        assert!(host.update_all(&mut world, 0.016).is_empty());
+        assert_eq!(host.attached_entity(id), Some(entity));
+
+        host.reload_with_state(
+            &mut world,
+            id,
+            r#"
+                return {
+                    restore_state = function(self, state) self.value = state.value end,
+                    start = function(self, engine)
+                        engine.components.set(engine.entity, "test.script_host_counter", { value = self.value })
+                    end,
+                    update = function(self, dt, engine)
+                        self.value = self.value + 1
+                        engine.components.set(engine.entity, "test.script_host_counter", { value = self.value })
+                    end
+                }
+            "#,
+            ScriptConfig::default(),
+        )
+        .expect("reload attached script with state");
+
+        assert_eq!(host.attached_entity(id), Some(entity));
+        assert_eq!(host.script_state(id), Some(crate::ScriptState::Started));
+        assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 5 }));
+        assert!(host.update_all(&mut world, 0.016).is_empty());
+        assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 6 }));
     }
 
     #[test]
@@ -592,5 +1023,39 @@ mod tests {
             Err(ScriptHostError::IdExhausted)
         ));
         assert!(host.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod attached_entity_api_tests {
+    use super::ScriptHost;
+    use crate::{ScriptConfig, ScriptInstance};
+    use z_ideal_scene::World;
+
+    #[test]
+    fn attached_script_can_use_its_scoped_entity_handle() {
+        let mut world = World::new();
+        let entity = world.spawn().expect("spawn attached entity");
+        let instance = ScriptInstance::load(
+            "attached_entity.lua",
+            r#"
+                return {
+                    start = function(self, engine)
+                        assert(engine.entity ~= nil)
+                        engine.entities.destroy(engine.entity)
+                    end
+                }
+            "#,
+            ScriptConfig::default(),
+        )
+        .expect("load script");
+
+        let mut host = ScriptHost::new();
+        let id = host
+            .attach(&world, entity, instance)
+            .expect("attach script");
+        assert_eq!(host.attached_entity(id), Some(entity));
+        assert!(host.start_all(&mut world).is_empty());
+        assert!(!world.is_alive(entity));
     }
 }

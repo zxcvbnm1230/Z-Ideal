@@ -312,7 +312,7 @@ impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
 
             match write {
                 DescriptorResourceWrite::Buffer(write) => {
-                    if !std::ptr::eq(self._pool.device, write.buffer.device) {
+                    if !std::ptr::eq(self._pool.device, write.buffer.device.as_ref()) {
                         return Err(VulkanError::DescriptorSetDeviceMismatch);
                     }
                     validate_buffer_descriptor_write(

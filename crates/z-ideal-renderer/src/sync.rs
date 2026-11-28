@@ -24,14 +24,14 @@ pub enum FenceWaitResult {
 /// A signaled fence is destroyed immediately. If it is still unsignaled, dropping
 /// the owner waits for device idle before destruction. Higher-level frame scheduling
 /// should retain and recycle fences rather than create them in the frame-critical path.
-pub struct VulkanFence<'device> {
-    device: &'device VulkanDevice,
+pub struct VulkanFence {
+    device: std::sync::Arc<VulkanDevice>,
     handle: vk::Fence,
 }
 
-impl<'device> VulkanFence<'device> {
+impl VulkanFence {
     /// Creates a fence owned by the supplied logical device.
-    pub fn new(device: &'device VulkanDevice, config: FenceConfig) -> Result<Self, VulkanError> {
+    pub fn new(device: &VulkanDevice, config: FenceConfig) -> Result<Self, VulkanError> {
         let flags = if config.signaled {
             vk::FenceCreateFlags::SIGNALED
         } else {
@@ -45,7 +45,10 @@ impl<'device> VulkanFence<'device> {
                 .create_fence(&info, None)
                 .map_err(|error| api_error("create Vulkan fence", error))?
         };
-        Ok(Self { device, handle })
+        Ok(Self {
+            device: device.shared_owner()?,
+            handle,
+        })
     }
 
     /// Returns the raw fence handle for queue submission and presentation operations.
@@ -55,7 +58,7 @@ impl<'device> VulkanFence<'device> {
     }
 
     pub(crate) fn belongs_to(&self, device: &VulkanDevice) -> bool {
-        std::ptr::eq(self.device, device)
+        std::ptr::eq(self.device.as_ref(), device)
     }
 
     /// Waits until this fence is signaled or the timeout expires.
@@ -96,7 +99,7 @@ impl<'device> VulkanFence<'device> {
     }
 }
 
-impl Drop for VulkanFence<'_> {
+impl Drop for VulkanFence {
     fn drop(&mut self) {
         if !matches!(self.is_signaled(), Ok(true))
             && let Err(error) = self.device.wait_idle()
@@ -116,14 +119,14 @@ impl Drop for VulkanFence<'_> {
 /// Dropping the owner waits for device idle before destroying the semaphore.
 /// Retain and recycle semaphores in frame scheduling rather than creating them
 /// repeatedly during rendering.
-pub struct VulkanSemaphore<'device> {
-    pub(super) device: &'device VulkanDevice,
+pub struct VulkanSemaphore {
+    pub(super) device: std::sync::Arc<VulkanDevice>,
     handle: vk::Semaphore,
 }
 
-impl<'device> VulkanSemaphore<'device> {
+impl VulkanSemaphore {
     /// Creates a binary semaphore owned by the supplied logical device.
-    pub fn new(device: &'device VulkanDevice) -> Result<Self, VulkanError> {
+    pub fn new(device: &VulkanDevice) -> Result<Self, VulkanError> {
         let info = vk::SemaphoreCreateInfo::default();
         // SAFETY: The device is live and the create info contains no borrowed pointers.
         let handle = unsafe {
@@ -132,7 +135,10 @@ impl<'device> VulkanSemaphore<'device> {
                 .create_semaphore(&info, None)
                 .map_err(|error| api_error("create Vulkan semaphore", error))?
         };
-        Ok(Self { device, handle })
+        Ok(Self {
+            device: device.shared_owner()?,
+            handle,
+        })
     }
 
     /// Returns the raw semaphore handle for queue submission and presentation operations.
@@ -142,11 +148,11 @@ impl<'device> VulkanSemaphore<'device> {
     }
 
     pub(crate) fn belongs_to(&self, device: &VulkanDevice) -> bool {
-        std::ptr::eq(self.device, device)
+        std::ptr::eq(self.device.as_ref(), device)
     }
 }
 
-impl Drop for VulkanSemaphore<'_> {
+impl Drop for VulkanSemaphore {
     fn drop(&mut self) {
         if let Err(error) = self.device.wait_idle() {
             tracing::warn!(

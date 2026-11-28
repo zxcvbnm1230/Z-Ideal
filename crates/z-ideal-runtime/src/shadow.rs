@@ -63,7 +63,7 @@ impl<'pipeline, 'layouts, 'device> VulkanShadowRenderer<'pipeline, 'layouts, 'de
         layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
         vertex_shader: &'pipeline VulkanShaderModule<'device>,
         fragment_shader: &'pipeline VulkanShaderModule<'device>,
-        render_pass: &'pipeline VulkanRenderPass<'device>,
+        render_pass: &'pipeline VulkanRenderPass,
         base_config: &GraphicsPipelineConfig,
     ) -> Result<Self, VulkanShadowRendererError> {
         let subpass = base_config.subpass;
@@ -94,7 +94,7 @@ impl<'pipeline, 'layouts, 'device> VulkanShadowRenderer<'pipeline, 'layouts, 'de
     /// depth-only framebuffer before this call. Returns the number of primitive draws.
     pub fn record<'recording, 'pool>(
         &'recording self,
-        meshes: &'recording VulkanSceneMeshes<'device>,
+        meshes: &'recording VulkanSceneMeshes,
         light_snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
         viewport: VulkanSceneViewport,

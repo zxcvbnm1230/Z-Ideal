@@ -117,7 +117,7 @@ fn record_texture_upload(device: &VulkanDevice, texture: &VulkanTexture2D<'_>) {
 
 fn record_scene_draws(
     device: &VulkanDevice,
-    gpu_scene: &VulkanSceneMeshes<'_>,
+    gpu_scene: &VulkanSceneMeshes,
     scene: &RenderSceneSnapshot,
     imported_texture: Option<&VulkanTexture2D<'_>>,
     material_factor: [f32; 4],

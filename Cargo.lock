@@ -2414,6 +2414,14 @@ dependencies = [
 [[package]]
 name = "z-ideal-editor"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
+ "z-ideal-assets",
+ "z-ideal-runtime",
+ "z-ideal-scene",
+ "z-ideal-scripting",
+]
 
 [[package]]
 name = "z-ideal-editor-app"
@@ -2489,7 +2497,10 @@ name = "z-ideal-runtime-app"
 version = "0.1.0"
 dependencies = [
  "tracing",
+ "winit",
  "z-ideal-core",
+ "z-ideal-platform",
+ "z-ideal-renderer",
  "z-ideal-runtime",
 ]
 

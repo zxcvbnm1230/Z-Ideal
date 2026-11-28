@@ -17,9 +17,10 @@ pub use scene::{
 };
 pub use world::{
     ColliderDesc, ColliderShape, PhysicsBodyHandle, PhysicsBodyState, PhysicsBodyType,
-    PhysicsConfigError, PhysicsError, PhysicsEvent, PhysicsOverlapHit, PhysicsQueryShape,
-    PhysicsRayCast, PhysicsRayHit, PhysicsShapeCast, PhysicsShapeCastHit, PhysicsShapeOverlap,
-    PhysicsWorld, PhysicsWorldConfig, RigidBodyDesc,
+    PhysicsConfigError, PhysicsError, PhysicsEvent, PhysicsJointFrame, PhysicsJointHandle,
+    PhysicsOverlapHit, PhysicsQueryShape, PhysicsRayCast, PhysicsRayHit, PhysicsShapeCast,
+    PhysicsShapeCastHit, PhysicsShapeOverlap, PhysicsWeldJointDesc, PhysicsWorld,
+    PhysicsWorldConfig, RigidBodyDesc,
 };
 
 /// Returns the crate's stable package name for diagnostics and tooling.

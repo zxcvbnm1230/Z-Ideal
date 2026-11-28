@@ -14,6 +14,7 @@ use mlua::{
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    io::{self, Write},
     rc::Rc,
     sync::{
         Arc,
@@ -53,6 +54,16 @@ pub const MIN_SCRIPT_TIME_BUDGET: Duration = Duration::from_millis(1);
 pub const DEFAULT_SCRIPT_TIME_BUDGET: Duration = Duration::from_millis(50);
 /// Maximum per-chunk and per-callback elapsed-time budget.
 pub const MAX_SCRIPT_TIME_BUDGET: Duration = Duration::from_secs(5);
+/// Maximum successful engine host API operations in one lifecycle callback.
+pub const MAX_SCRIPT_HOST_API_CALLS: u32 = 4_096;
+/// Maximum serialized size of one component in a callback-entry snapshot.
+pub const MAX_SCRIPT_COMPONENT_SNAPSHOT_ENTRY_BYTES: usize = 1024 * 1024;
+/// Maximum aggregate serialized component data in one callback-entry snapshot.
+pub const MAX_SCRIPT_COMPONENT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of entities included in one callback-entry snapshot.
+pub const MAX_SCRIPT_SNAPSHOT_ENTITIES: usize = 65_536;
+/// Maximum serialized JSON state transferred by one script hot reload.
+pub const MAX_SCRIPT_MIGRATION_STATE_BYTES: usize = 1024 * 1024;
 
 /// Configuration for one isolated Lua script instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +106,8 @@ pub enum ScriptPhase {
     Update,
     /// Event callback.
     Event,
+    /// State export/import during a script reload.
+    Reload,
     /// One-time shutdown callback.
     Shutdown,
 }
@@ -144,6 +157,9 @@ pub enum ScriptError {
     /// The source exceeds the configured hard size limit.
     #[error("script source is {actual} bytes; maximum is {maximum} bytes")]
     SourceTooLarge { actual: usize, maximum: usize },
+    /// Hot-reload state exceeds the migration size limit.
+    #[error("script migration state is {actual} bytes; maximum is {maximum} bytes")]
+    MigrationStateTooLarge { actual: usize, maximum: usize },
     /// Imported asset declares an API version unsupported by this runtime.
     #[error(
         "script '{source_name}' requires API version {found}; supported version is {supported}"
@@ -209,6 +225,16 @@ pub enum ScriptError {
         component_id: String,
         message: String,
     },
+    /// A callback-entry scene snapshot exceeded a configured host-memory bound.
+    #[error("script component snapshot {resource} is {actual} units; maximum is {maximum}")]
+    ComponentSnapshotLimitExceeded {
+        /// Bounded resource that was exhausted.
+        resource: &'static str,
+        /// Observed size or count.
+        actual: usize,
+        /// Configured maximum size or count.
+        maximum: usize,
+    },
     /// Applying script-issued scene commands failed.
     #[error("scene commands failed during {phase:?} for script '{source_name}': {message}")]
     CommandApplication {
@@ -235,7 +261,7 @@ pub enum ScriptRegistryError {
     DuplicatePrefabName(String),
 }
 
-type EncodeComponent = fn(&World, Entity) -> Result<Option<serde_json::Value>, String>;
+type EncodeComponent = fn(&World, Entity) -> Result<Option<(serde_json::Value, usize)>, String>;
 type QueueComponentInsert =
     fn(&mut Commands, EntityTarget, serde_json::Value) -> Result<(), String>;
 type QueueComponentRemove = fn(&mut Commands, EntityTarget);
@@ -247,15 +273,54 @@ struct ComponentBinding {
     queue_remove: QueueComponentRemove,
 }
 
+struct BoundedJsonWriter {
+    bytes: Vec<u8>,
+    maximum: usize,
+}
+
+impl BoundedJsonWriter {
+    fn new(maximum: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(maximum.min(4096)),
+            maximum,
+        }
+    }
+}
+
+impl Write for BoundedJsonWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let requested = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("serialized component size overflow"))?;
+        if requested > self.maximum {
+            return Err(io::Error::other(format!(
+                "serialized component exceeds {} bytes",
+                self.maximum
+            )));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn encode_component<T: Component>(
     world: &World,
     entity: Entity,
-) -> Result<Option<serde_json::Value>, String> {
-    world
-        .get::<T>(entity)
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|error| error.to_string())
+) -> Result<Option<(serde_json::Value, usize)>, String> {
+    let Some(component) = world.get::<T>(entity) else {
+        return Ok(None);
+    };
+    let mut writer = BoundedJsonWriter::new(MAX_SCRIPT_COMPONENT_SNAPSHOT_ENTRY_BYTES);
+    serde_json::to_writer(&mut writer, component).map_err(|error| error.to_string())?;
+    let encoded_size = writer.bytes.len();
+    let value = serde_json::from_slice(&writer.bytes).map_err(|error| error.to_string())?;
+    Ok(Some((value, encoded_size)))
 }
 
 fn queue_component_insert<T: Component>(
@@ -535,20 +600,104 @@ impl ScriptInstance {
         Ok(())
     }
 
-    /// Replaces this script with a newly loaded source.
+    /// Replaces this script with a newly loaded source and fresh state.
     ///
     /// Reload is permitted only while Loaded or Shutdown. A Started instance
     /// must first complete shutdown (with its bound World when scene APIs were
-    /// used). The replacement receives a fresh VM and empty script state;
-    /// failed replacement loading leaves the original instance unchanged.
+    /// used). Failed replacement loading leaves the original instance unchanged.
     pub fn reload(&mut self, source: &str, config: ScriptConfig) -> Result<(), ScriptError> {
+        self.require_reloadable()?;
+        let mut replacement = Self::load(self.source_name.clone(), source, config)?;
+        self.copy_runtime_bindings_to(&mut replacement);
+        *self = replacement;
+        Ok(())
+    }
+
+    /// Replaces this script while explicitly migrating JSON-compatible script state.
+    ///
+    /// The old script may define save_state(self), returning a value supported by
+    /// Lua's serde integration. The replacement may define restore_state(self, state).
+    /// Missing hooks are allowed; in that case the state is JSON null. Both hooks run
+    /// under the configured instruction and elapsed-time budgets. Migration is capped
+    /// at MAX_SCRIPT_MIGRATION_STATE_BYTES. The replacement is committed only after
+    /// loading and restore_state both succeed.
+    pub fn reload_with_state(
+        &mut self,
+        source: &str,
+        config: ScriptConfig,
+    ) -> Result<(), ScriptError> {
+        let replacement = self.prepare_reload_with_state(source, config)?;
+        *self = replacement;
+        Ok(())
+    }
+
+    /// Builds a migrated replacement without mutating this instance.
+    ///
+    /// This is used by the script host to prepare an entire package generation
+    /// before atomically replacing its attached instances.
+    pub(crate) fn prepare_reload_with_state(
+        &self,
+        source: &str,
+        config: ScriptConfig,
+    ) -> Result<Self, ScriptError> {
+        self.require_reloadable()?;
+        let save_state = read_callback(&self.script, "save_state", &self.source_name)?;
+        let saved_state = match save_state {
+            Some(callback) => {
+                self.call_value::<Value, _>(ScriptPhase::Reload, &callback, (self.script.clone(),))?
+            }
+            None => Value::Nil,
+        };
+        let state: serde_json::Value = self
+            .lua
+            .from_value(saved_state)
+            .map_err(|error| self.execution_error(ScriptPhase::Reload, error))?;
+        let encoded_state = serde_json::to_vec(&state).map_err(|error| ScriptError::Execution {
+            source_name: self.source_name.clone(),
+            phase: ScriptPhase::Reload,
+            message: format!("could not encode migration state: {error}"),
+        })?;
+        if encoded_state.len() > MAX_SCRIPT_MIGRATION_STATE_BYTES {
+            return Err(ScriptError::MigrationStateTooLarge {
+                actual: encoded_state.len(),
+                maximum: MAX_SCRIPT_MIGRATION_STATE_BYTES,
+            });
+        }
+
+        let mut replacement = Self::load(self.source_name.clone(), source, config)?;
+        if let Some(restore_state) = read_callback(
+            &replacement.script,
+            "restore_state",
+            &replacement.source_name,
+        )? {
+            let state_value = replacement
+                .lua
+                .to_value(&state)
+                .map_err(|error| replacement.execution_error(ScriptPhase::Reload, error))?;
+            replacement.call_value::<(), _>(
+                ScriptPhase::Reload,
+                &restore_state,
+                (replacement.script.clone(), state_value),
+            )?;
+        }
+        self.copy_runtime_bindings_to(&mut replacement);
+        Ok(replacement)
+    }
+
+    fn copy_runtime_bindings_to(&self, replacement: &mut Self) {
+        replacement.paused = self.paused;
+        replacement.world_identity = self.world_identity.clone();
+        replacement.attached_entity = self.attached_entity;
+        replacement.component_registry = self.component_registry.clone();
+        replacement.prefab_registry = Rc::clone(&self.prefab_registry);
+    }
+
+    fn require_reloadable(&self) -> Result<(), ScriptError> {
         if self.state == ScriptState::Started {
             return Err(ScriptError::ReloadWhileStarted {
                 source_name: self.source_name.clone(),
             });
         }
-        let replacement = Self::load(self.source_name.clone(), source, config)?;
-        *self = replacement;
         Ok(())
     }
 
@@ -602,14 +751,14 @@ impl ScriptInstance {
                 &callback,
                 (self.script.clone(), delta_seconds, context.api.clone()),
             );
-            context.active.set(false);
+            context.active.active.set(false);
             if let Err(error) = result {
                 invalidate_pending_handles(&context.handles);
                 invalidate_prefab_tickets(&context.prefab_tickets);
                 return Err(error);
             }
         } else {
-            context.active.set(false);
+            context.active.active.set(false);
         }
         self.apply_command_context(world, ScriptPhase::FixedUpdate, context)
     }
@@ -674,14 +823,14 @@ impl ScriptInstance {
                 &callback,
                 (self.script.clone(), context.api.clone()),
             );
-            context.active.set(false);
+            context.active.active.set(false);
             if let Err(error) = result {
                 invalidate_pending_handles(&context.handles);
                 invalidate_prefab_tickets(&context.prefab_tickets);
                 return Err(error);
             }
         } else {
-            context.active.set(false);
+            context.active.active.set(false);
         }
         self.state = ScriptState::Started;
         self.apply_command_context(world, ScriptPhase::Start, context)
@@ -710,14 +859,14 @@ impl ScriptInstance {
                 &callback,
                 (self.script.clone(), delta_seconds, context.api.clone()),
             );
-            context.active.set(false);
+            context.active.active.set(false);
             if let Err(error) = result {
                 invalidate_pending_handles(&context.handles);
                 invalidate_prefab_tickets(&context.prefab_tickets);
                 return Err(error);
             }
         } else {
-            context.active.set(false);
+            context.active.active.set(false);
         }
         self.apply_command_context(world, ScriptPhase::Update, context)
     }
@@ -766,14 +915,14 @@ impl ScriptInstance {
                 &callback,
                 (self.script.clone(), name, payload, context.api.clone()),
             );
-            context.active.set(false);
+            context.active.active.set(false);
             if let Err(error) = result {
                 invalidate_pending_handles(&context.handles);
                 invalidate_prefab_tickets(&context.prefab_tickets);
                 return Err(error);
             }
         } else {
-            context.active.set(false);
+            context.active.active.set(false);
         }
         self.apply_command_context(world, ScriptPhase::Event, context)
     }
@@ -796,14 +945,14 @@ impl ScriptInstance {
                         &callback,
                         (self.script.clone(), context.api.clone()),
                     );
-                    context.active.set(false);
+                    context.active.active.set(false);
                     if let Err(error) = result {
                         invalidate_pending_handles(&context.handles);
                         invalidate_prefab_tickets(&context.prefab_tickets);
                         return Err(error);
                     }
                 } else {
-                    context.active.set(false);
+                    context.active.active.set(false);
                 }
                 self.state = ScriptState::Shutdown;
                 self.apply_command_context(world, ScriptPhase::Shutdown, context)
@@ -829,18 +978,25 @@ impl ScriptInstance {
         Ok(())
     }
 
-    pub(crate) fn bind_world(&mut self, world: &World) -> Result<(), ScriptError> {
-        let identity = world.identity();
-        match &self.world_identity {
-            Some(bound) if bound != &identity => Err(ScriptError::WorldMismatch {
+    pub(crate) fn validate_world_binding(&self, world: &World) -> Result<(), ScriptError> {
+        if self
+            .world_identity
+            .as_ref()
+            .is_some_and(|bound| bound != &world.identity())
+        {
+            return Err(ScriptError::WorldMismatch {
                 source_name: self.source_name.clone(),
-            }),
-            Some(_) => Ok(()),
-            None => {
-                self.world_identity = Some(identity);
-                Ok(())
-            }
+            });
         }
+        Ok(())
+    }
+
+    pub(crate) fn bind_world(&mut self, world: &World) -> Result<(), ScriptError> {
+        self.validate_world_binding(world)?;
+        if self.world_identity.is_none() {
+            self.world_identity = Some(world.identity());
+        }
+        Ok(())
     }
 
     fn create_command_context(
@@ -852,7 +1008,7 @@ impl ScriptInstance {
         let handles = Rc::new(RefCell::new(Vec::new()));
         let prefab_tickets = Rc::new(RefCell::new(Vec::new()));
         let destroyed_prefabs = Rc::new(RefCell::new(Vec::new()));
-        let active = Rc::new(Cell::new(true));
+        let active = Rc::new(CallbackApiBudget::new());
         let api = self
             .lua
             .create_table()
@@ -954,16 +1110,41 @@ impl ScriptInstance {
             .map_err(|error| self.execution_error(phase, error))?;
 
         let world_entities = world.entities();
+        if world_entities.len() > MAX_SCRIPT_SNAPSHOT_ENTITIES {
+            return Err(ScriptError::ComponentSnapshotLimitExceeded {
+                resource: "entity count",
+                actual: world_entities.len(),
+                maximum: MAX_SCRIPT_SNAPSHOT_ENTITIES,
+            });
+        }
         let alive_entities: Rc<HashSet<Entity>> = Rc::new(world_entities.iter().copied().collect());
         let mut component_snapshot = HashMap::new();
+        let mut component_snapshot_bytes = 0usize;
         for entity in &world_entities {
             for (component_id, binding) in &self.component_registry {
-                if let Some(value) = (binding.encode)(world, *entity).map_err(|message| {
-                    ScriptError::ComponentSnapshot {
-                        component_id: (*component_id).to_owned(),
-                        message,
+                if let Some((value, encoded_size)) =
+                    (binding.encode)(world, *entity).map_err(|message| {
+                        ScriptError::ComponentSnapshot {
+                            component_id: (*component_id).to_owned(),
+                            message,
+                        }
+                    })?
+                {
+                    component_snapshot_bytes =
+                        component_snapshot_bytes.checked_add(encoded_size).ok_or(
+                            ScriptError::ComponentSnapshotLimitExceeded {
+                                resource: "serialized bytes",
+                                actual: usize::MAX,
+                                maximum: MAX_SCRIPT_COMPONENT_SNAPSHOT_BYTES,
+                            },
+                        )?;
+                    if component_snapshot_bytes > MAX_SCRIPT_COMPONENT_SNAPSHOT_BYTES {
+                        return Err(ScriptError::ComponentSnapshotLimitExceeded {
+                            resource: "serialized bytes",
+                            actual: component_snapshot_bytes,
+                            maximum: MAX_SCRIPT_COMPONENT_SNAPSHOT_BYTES,
+                        });
                     }
-                })? {
                     component_snapshot.insert((*entity, (*component_id).to_owned()), value);
                 }
             }
@@ -1169,6 +1350,8 @@ impl ScriptInstance {
                                     "entity command buffer is already borrowed".into(),
                                 )
                             })?;
+                        let instance_entity_count = instance.entities().count();
+                        charge_host_api_work(&prefab_destroy_active, instance_entity_count)?;
                         for (_, entity) in instance.entities() {
                             commands.despawn(EntityTarget::Existing(entity));
                         }
@@ -1360,17 +1543,30 @@ impl ScriptInstance {
     where
         A: mlua::IntoLuaMulti,
     {
+        self.call_value::<(), A>(phase, callback, args)
+    }
+
+    fn call_value<R, A>(
+        &self,
+        phase: ScriptPhase,
+        callback: &Function,
+        args: A,
+    ) -> Result<R, ScriptError>
+    where
+        R: mlua::FromLuaMulti,
+        A: mlua::IntoLuaMulti,
+    {
         self.executed_instructions.store(0, Ordering::Relaxed);
         self.callback_started_at.set(Instant::now());
-        callback
-            .call::<()>(args)
+        let value = callback
+            .call::<R>(args)
             .map_err(|error| ScriptError::Execution {
                 source_name: self.source_name.clone(),
                 phase,
                 message: error.to_string(),
             })?;
         let _keep_vm_alive = &self.lua;
-        Ok(())
+        Ok(value)
     }
 
     /// Returns the configured per-callback instruction budget.
@@ -1426,17 +1622,54 @@ struct CallbackCommands {
     handles: EntityHandleRegistry,
     prefab_tickets: PrefabTicketRegistry,
     destroyed_prefabs: PrefabTicketRegistry,
-    active: Rc<Cell<bool>>,
+    active: Rc<CallbackApiBudget>,
 }
 
-fn ensure_context_active(active: &Cell<bool>) -> mlua::Result<()> {
-    if active.get() {
-        Ok(())
-    } else {
-        Err(mlua::Error::RuntimeError(
-            "engine callback API has expired".into(),
-        ))
+struct CallbackApiBudget {
+    active: Cell<bool>,
+    calls: Cell<u32>,
+}
+
+impl CallbackApiBudget {
+    fn new() -> Self {
+        Self {
+            active: Cell::new(true),
+            calls: Cell::new(0),
+        }
     }
+}
+
+fn charge_host_api_work(
+    budget: &CallbackApiBudget,
+    additional_operations: usize,
+) -> mlua::Result<()> {
+    let additional_operations = u32::try_from(additional_operations).map_err(|_| {
+        mlua::Error::RuntimeError("script host API operation budget exceeded".into())
+    })?;
+    let calls = budget.calls.get();
+    if additional_operations > MAX_SCRIPT_HOST_API_CALLS.saturating_sub(calls) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "script host API operation budget exceeded ({MAX_SCRIPT_HOST_API_CALLS} calls per callback)"
+        )));
+    }
+    budget.calls.set(calls + additional_operations);
+    Ok(())
+}
+
+fn ensure_context_active(budget: &CallbackApiBudget) -> mlua::Result<()> {
+    if !budget.active.get() {
+        return Err(mlua::Error::RuntimeError(
+            "engine callback API has expired".into(),
+        ));
+    }
+    let calls = budget.calls.get();
+    if calls >= MAX_SCRIPT_HOST_API_CALLS {
+        return Err(mlua::Error::RuntimeError(format!(
+            "script host API operation budget exceeded ({MAX_SCRIPT_HOST_API_CALLS} calls per callback)"
+        )));
+    }
+    budget.calls.set(calls + 1);
+    Ok(())
 }
 
 fn entity_target(entity: &AnyUserData) -> mlua::Result<EntityTarget> {

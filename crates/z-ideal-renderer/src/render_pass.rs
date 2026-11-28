@@ -79,8 +79,8 @@ pub struct RenderPassConfig {
 }
 
 /// Owns a Vulkan render pass and the attachment metadata needed by framebuffers/pipelines.
-pub struct VulkanRenderPass<'device> {
-    pub(super) device: &'device VulkanDevice,
+pub struct VulkanRenderPass {
+    pub(super) device: std::sync::Arc<VulkanDevice>,
     handle: vk::RenderPass,
     config: RenderPassConfig,
     attachment_usage: Vec<vk::ImageUsageFlags>,
@@ -89,12 +89,9 @@ pub struct VulkanRenderPass<'device> {
     subpass_has_depth: Vec<bool>,
 }
 
-impl<'device> VulkanRenderPass<'device> {
+impl VulkanRenderPass {
     /// Creates a render pass after validating all attachment and subpass references.
-    pub fn new(
-        device: &'device VulkanDevice,
-        config: RenderPassConfig,
-    ) -> Result<Self, VulkanError> {
+    pub fn new(device: &VulkanDevice, config: RenderPassConfig) -> Result<Self, VulkanError> {
         let metadata = validate_render_pass_config(&config)?;
         let attachments: Vec<_> = config
             .attachments
@@ -182,7 +179,7 @@ impl<'device> VulkanRenderPass<'device> {
         };
 
         Ok(Self {
-            device,
+            device: device.shared_owner()?,
             handle,
             config,
             attachment_usage: metadata.attachment_usage,
@@ -235,7 +232,7 @@ impl<'device> VulkanRenderPass<'device> {
     }
 }
 
-impl Drop for VulkanRenderPass<'_> {
+impl Drop for VulkanRenderPass {
     fn drop(&mut self) {
         // SAFETY: Framebuffers and pipelines borrow this render pass, and recorded command
         // buffers retain those wrappers until their submission fences complete.
@@ -247,9 +244,9 @@ impl Drop for VulkanRenderPass<'_> {
 
 /// Owns a framebuffer and retains its render pass and image views.
 pub struct VulkanFramebuffer<'render_pass, 'views, 'image, 'device> {
-    device: &'device VulkanDevice,
+    device: std::sync::Arc<VulkanDevice>,
     handle: vk::Framebuffer,
-    render_pass: &'render_pass VulkanRenderPass<'device>,
+    render_pass: &'render_pass VulkanRenderPass,
     _attachments: Vec<&'views VulkanImageView<'image, 'device>>,
     extent: vk::Extent2D,
     layers: u32,
@@ -260,7 +257,7 @@ impl<'render_pass, 'views, 'image, 'device>
 {
     /// Creates a framebuffer from views matching every render-pass attachment.
     pub fn new(
-        render_pass: &'render_pass VulkanRenderPass<'device>,
+        render_pass: &'render_pass VulkanRenderPass,
         attachments: &[&'views VulkanImageView<'image, 'device>],
         extent: vk::Extent2D,
         layers: u32,
@@ -307,7 +304,7 @@ impl<'render_pass, 'views, 'image, 'device>
                 .map_err(|error| api_error("create Vulkan framebuffer", error))?
         };
         Ok(Self {
-            device: render_pass.device,
+            device: std::sync::Arc::clone(&render_pass.device),
             handle,
             render_pass,
             _attachments: attachments.to_vec(),
@@ -324,7 +321,7 @@ impl<'render_pass, 'views, 'image, 'device>
 
     /// Returns the render pass this framebuffer was created for.
     #[must_use]
-    pub const fn render_pass(&self) -> &'render_pass VulkanRenderPass<'device> {
+    pub const fn render_pass(&self) -> &'render_pass VulkanRenderPass {
         self.render_pass
     }
 
@@ -350,7 +347,7 @@ impl Drop for VulkanFramebuffer<'_, '_, '_, '_> {
 }
 
 fn validate_framebuffer_attachment(
-    render_pass: &VulkanRenderPass<'_>,
+    render_pass: &VulkanRenderPass,
     index: usize,
     view: &VulkanImageView<'_, '_>,
     extent: vk::Extent2D,
@@ -365,7 +362,7 @@ fn validate_framebuffer_attachment(
         .attachment_usage
         .get(index)
         .ok_or(VulkanError::InvalidFramebufferConfig)?;
-    if !std::ptr::eq(render_pass.device, view.image().device) {
+    if !std::ptr::eq(render_pass.device.as_ref(), view.image().device) {
         return Err(VulkanError::FramebufferDeviceMismatch);
     }
     let image = view.image().config();
@@ -415,10 +412,10 @@ fn validate_framebuffer_attachment(
 /// The framebuffer borrows both the render pass and swapchain. Recreating or dropping either
 /// resource is therefore prevented while this framebuffer exists.
 pub struct VulkanSwapchainFramebuffer<'render_pass, 'swapchain, 'device> {
-    device: &'device VulkanDevice,
+    device: std::sync::Arc<VulkanDevice>,
     handle: vk::Framebuffer,
-    render_pass: &'render_pass VulkanRenderPass<'device>,
-    _swapchain: &'swapchain VulkanSwapchain<'device>,
+    render_pass: &'render_pass VulkanRenderPass,
+    _swapchain: &'swapchain VulkanSwapchain,
     _attachments: Vec<&'swapchain VulkanImageView<'swapchain, 'device>>,
     image_index: u32,
     extent: vk::Extent2D,
@@ -429,8 +426,8 @@ impl<'render_pass, 'swapchain, 'device>
 {
     /// Creates a framebuffer for a single-color-attachment render pass and one swapchain image.
     pub fn new(
-        render_pass: &'render_pass VulkanRenderPass<'device>,
-        swapchain: &'swapchain VulkanSwapchain<'device>,
+        render_pass: &'render_pass VulkanRenderPass,
+        swapchain: &'swapchain VulkanSwapchain,
         image_index: u32,
     ) -> Result<Self, VulkanError> {
         Self::with_attachments(render_pass, swapchain, image_index, 0, &[])
@@ -443,15 +440,15 @@ impl<'render_pass, 'swapchain, 'device>
     /// order with that slot omitted. This supports depth/stencil attachments and multisample
     /// color targets whose resolve attachment is the swapchain image.
     pub fn with_attachments(
-        render_pass: &'render_pass VulkanRenderPass<'device>,
-        swapchain: &'swapchain VulkanSwapchain<'device>,
+        render_pass: &'render_pass VulkanRenderPass,
+        swapchain: &'swapchain VulkanSwapchain,
         image_index: u32,
         swapchain_attachment_index: u32,
         attachments: &[&'swapchain VulkanImageView<'swapchain, 'device>],
     ) -> Result<Self, VulkanError> {
         let attachment_count = render_pass.config.attachments.len();
         let swapchain_format = swapchain.format().ok_or(VulkanError::MissingSwapchain)?;
-        if !swapchain.belongs_to(render_pass.device)
+        if !swapchain.belongs_to(render_pass.device.as_ref())
             || !swapchain_attachment_arity_is_valid(
                 attachment_count,
                 swapchain_attachment_index,
@@ -541,7 +538,7 @@ impl<'render_pass, 'swapchain, 'device>
                 .map_err(|error| api_error("create Vulkan swapchain framebuffer", error))?
         };
         Ok(Self {
-            device: render_pass.device,
+            device: std::sync::Arc::clone(&render_pass.device),
             handle,
             render_pass,
             _swapchain: swapchain,
@@ -559,7 +556,7 @@ impl<'render_pass, 'swapchain, 'device>
 
     /// Returns the render pass this framebuffer was created for.
     #[must_use]
-    pub const fn render_pass(&self) -> &'render_pass VulkanRenderPass<'device> {
+    pub const fn render_pass(&self) -> &'render_pass VulkanRenderPass {
         self.render_pass
     }
 

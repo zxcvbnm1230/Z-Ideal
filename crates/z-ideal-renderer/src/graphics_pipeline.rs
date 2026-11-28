@@ -64,7 +64,7 @@ pub struct VulkanGraphicsPipeline<'pipeline, 'layouts, 'device> {
     _layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
     _vertex_shader: &'pipeline VulkanShaderModule<'device>,
     _fragment_shader: &'pipeline VulkanShaderModule<'device>,
-    _render_pass: &'pipeline VulkanRenderPass<'device>,
+    _render_pass: &'pipeline VulkanRenderPass,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanGraphicsPipeline<'pipeline, 'layouts, 'device> {
@@ -73,12 +73,12 @@ impl<'pipeline, 'layouts, 'device> VulkanGraphicsPipeline<'pipeline, 'layouts, '
         layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
         vertex_shader: &'pipeline VulkanShaderModule<'device>,
         fragment_shader: &'pipeline VulkanShaderModule<'device>,
-        render_pass: &'pipeline VulkanRenderPass<'device>,
+        render_pass: &'pipeline VulkanRenderPass,
         config: &GraphicsPipelineConfig,
     ) -> Result<Self, VulkanError> {
         if !std::ptr::eq(layout.device, vertex_shader.device)
             || !std::ptr::eq(layout.device, fragment_shader.device)
-            || !std::ptr::eq(layout.device, render_pass.device)
+            || !std::ptr::eq(layout.device, render_pass.device.as_ref())
         {
             return Err(VulkanError::ShaderModuleDeviceMismatch);
         }

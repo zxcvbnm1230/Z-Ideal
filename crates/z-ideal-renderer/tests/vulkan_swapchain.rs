@@ -7,7 +7,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event_loop::{ActiveEventLoop, EventLoop},
-    platform::x11::EventLoopBuilderExtX11,
+    platform::wayland::EventLoopBuilderExtWayland,
     window::{Window, WindowAttributes},
 };
 use z_ideal_renderer::{
@@ -18,9 +18,9 @@ use z_ideal_renderer::{
     VulkanSwapchainFramebuffer,
 };
 
-/// Runs against an X11 Vulkan ICD and Khronos validation layer; CI uses Xvfb + Mesa lavapipe.
+/// Runs against a Wayland compositor, Vulkan ICD, and Khronos validation layer.
 #[test]
-#[ignore = "requires X11/Xvfb, a Vulkan ICD, and VK_LAYER_KHRONOS_validation"]
+#[ignore = "requires a Wayland compositor, a Vulkan ICD, and VK_LAYER_KHRONOS_validation"]
 fn swapchain_frame_submission_presents_with_a_depth_attachment_validation_clean() {
     struct TestApplication {
         result: Option<Result<(), String>>,
@@ -49,12 +49,12 @@ fn swapchain_frame_submission_presents_with_a_depth_attachment_validation_clean(
     }
 
     let mut builder = EventLoop::builder();
-    builder.with_x11().with_any_thread(true);
-    let event_loop = builder.build().expect("create X11 event loop");
+    builder.with_wayland().with_any_thread(true);
+    let event_loop = builder.build().expect("create Wayland event loop");
     let mut application = TestApplication { result: None };
     event_loop
         .run_app(&mut application)
-        .expect("run X11 presentation test application");
+        .expect("run Wayland presentation test application");
     application
         .result
         .expect("application resumed and attempted Vulkan presentation")
@@ -177,7 +177,8 @@ fn run_swapchain_validation(window: &Window) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
 
-    let mut scheduler = VulkanFrameScheduler::new(device, 1).map_err(|error| error.to_string())?;
+    let mut scheduler =
+        VulkanFrameScheduler::new(context.device_owner(), 1).map_err(|error| error.to_string())?;
     let queue = VulkanQueue::graphics(device);
     let command_pool = VulkanCommandPool::new(device, CommandPoolConfig::default())
         .map_err(|error| error.to_string())?;

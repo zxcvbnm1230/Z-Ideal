@@ -4,16 +4,24 @@
 serializable scene physics components, ECS synchronization, collision filters,
 ray/shape queries, overlap queries, contact/sensor event delivery, Lua source
 import, and a Lua VM with scene bindings, lifecycle, events, prefab commands
-and bounded instruction, elapsed-time and Lua-VM memory execution are
-implemented. Script filesystem discovery and transactional package cooking
+and bounded instruction, elapsed-time, Lua-VM memory and per-callback host
+API execution are implemented. Script filesystem discovery and transactional package cooking
 are implemented. The runtime simulation coordinator now drives script
 lifecycle, fixed-step physics, physics event delivery and diagnostics.
 The editor CLI can cook script packages. RuntimeScriptPackage verifies and
 loads them, and RuntimeSimulation mounts packages and synchronizes serializable
-ScriptSet components into ordered, entity-bound script attachments. Editor
-diagnostics, packaged window/render loop integration, hard deadlines for
-native host calls and host API quotas remain outstanding. The VM allocator
-quota does not include Rust-side component snapshots or other host allocations.
+ScriptSet components into ordered, entity-bound script attachments. The editor
+has a bounded diagnostics history model and a polling-based, debounced script
+package rebuild scheduler with immutable verified generations; the CLI exposes
+watch-scripts. The editor play-mode session now composes RuntimeSimulation, verified package
+rebuild/mounting and bounded diagnostics history. A graphical diagnostics
+window and packaged scene rendering and graphical editor integration remain outstanding, as do
+hard deadlines for native host calls.
+The per-callback host API quota is 4,096 operations. Component snapshots are
+limited to 65,536 entities, 1 MiB per serialized component and 8 MiB aggregate
+serialized component data. Those byte limits do not exactly bound Rust heap
+overhead for decoded JSON values; the Lua VM allocator quota also excludes
+other Rust-side host allocations.
 
 ## Roadmap scope
 
@@ -23,7 +31,13 @@ quota does not include Rust-side component snapshots or other host allocations.
 - Deferred entity and prefab commands with generation-safe script handles.
 
 **Exit gate:** every public physics and Lua API path is covered by automated
-tests. This gate is not yet met.
+tests. This gate is not yet met; the current audit has added regression coverage
+for malformed Lua Transform values, unknown component IDs, hierarchy-cycle
+rejection, explicit errors when scene query/event results reference physics
+bodies that have no scene-entity mapping, and independent invalid-field checks
+for world, rigid-body and collider descriptors. The remaining public API surface
+still requires a method-by-method coverage review before this gate can be marked
+met.
 
 ## Implemented foundation
 
@@ -78,7 +92,12 @@ tests. This gate is not yet met.
   Entity handles to physics body handles.
 - synchronize creates bodies for entities with both components, updates
   static/kinematic transforms, recreates bodies after descriptor changes,
-  and destroys bodies after component removal or entity despawn.
+  and destroys bodies after component removal or entity despawn. It validates
+  every participating world transform and complete scaled native body/collider
+  descriptor before mutating existing native bodies. This rejects invalid
+  values introduced through mutable component access without first deleting
+  stale bindings; backend failures during subsequent native operations can
+  still leave partial synchronization and require a retry.
 - writeback_dynamic_transforms copies simulated dynamic poses into scene
   Transform components after fixed simulation steps. Presentation
   interpolation remains separate.
@@ -114,7 +133,7 @@ tests. This gate is not yet met.
   shape-query hits and event snapshots, including the entity identity for a
   body removed during the immediately preceding synchronization.
 
-Joints, mesh/compound colliders and height fields are not implemented.
+Weld joints are implemented with world-unique generation-safe handles and automatic invalidation when either connected body is destroyed. Additional joint types, mesh/compound colliders and height fields are not implemented.
 
 ### Lua VM, lifecycle and scene API
 
@@ -133,8 +152,11 @@ Joints, mesh/compound colliders and height fields are not implemented.
   64 MiB. This limit excludes Rust-side host allocations. Each chunk/callback
   also has a 50 ms default elapsed-time budget, configurable from 1 ms to 5 s
   and checked every 1,000 VM instructions. The hook cannot interrupt a long
-  native host call, and native host API quotas are not implemented; run trusted
-  project scripts until those controls and a formal trust policy exist.
+  native host call. Each lifecycle callback has a 4,096-operation native host
+  API quota. Callback component snapshots are limited to 65,536 entities,
+  1 MiB per serialized component and 8 MiB aggregate serialized data; those
+  limits do not exactly bound Rust heap overhead. Run trusted project scripts
+  until hard native-call deadlines and a formal trust policy exist.
 - Engine API tables are callback-scoped and become invalid after callback
   return. Script instances bind to one opaque World identity; use of another
   World is rejected.
@@ -152,8 +174,13 @@ Joints, mesh/compound colliders and height fields are not implemented.
   into diagnostics and prunes despawned attachments. The runtime crate
   re-exports the host API.
 - Events use JSON payloads bounded to 64 KiB and 64 nesting levels, with names
-  bounded to 128 bytes. Reload replaces the VM only while Loaded or Shutdown;
-  running hot reload and state migration are not implemented.
+  bounded to 128 bytes. ScriptInstance supports reload only while Loaded or
+  Shutdown. The optional save_state(self)/restore_state(self, state) protocol
+  migrates JSON-compatible state across VMs with a 1 MiB serialized-state cap;
+  both hooks use the normal VM instruction and elapsed-time budgets. ScriptHost
+  and RuntimeSimulation expose attached-script reload operations that preserve
+  attachment identity, entity/world binding, registered component/prefab APIs,
+  and pause state. Failed migration keeps the old shutdown instance attached.
 - Focused test counts are maintained by the crate test suites and CI rather
   than frozen here; run the full workspace validation gate for current totals.
 
@@ -178,8 +205,23 @@ Joints, mesh/compound colliders and height fields are not implemented.
 - Pausing coordinates the fixed-step accumulator and ScriptHost. Shutdown,
   application event dispatch, custom script instances and imported ScriptAsset
   attachment are exposed by RuntimeSimulation.
-- The packaged runtime application is not yet connected to PlatformEventLoop,
-  a complete window/render frame loop or editor play mode.
+- The packaged runtime application owns RuntimeSimulation for its process
+  lifetime and advances it from PlatformEventLoop redraw events. It loads a
+  versioned scene document with --scene and mounts a verified cooked script
+  package with --scripts before entering the event loop. The loop uses a
+  monotonic frame delta, a bounded 16 ms redraw cadence and waits while the
+  window is minimized.
+- The runtime now creates a persistent Vulkan window renderer. Shared Arc-backed
+  device/surface/swapchain/scheduler/render-pass ownership removes the earlier
+  self-referential lifetime obstacle without unsafe code. The initial renderer
+  records a clear-only swapchain render pass, submits it with per-frame
+  synchronization, waits for completion, and presents. Resize, zero extent,
+  out-of-date and suboptimal paths are handled. MeshGpu/VulkanSceneMeshes now
+  retain shared ownership of the logical device through their GPU buffers, so
+  uploaded scene geometry can be held as persistent runtime state without a
+  self-referential device borrow. The packaged runtime still does not populate
+  an imported-asset cache, create the PBR target/descriptors, or connect ECS
+  scene extraction to swapchain draw submission.
 
 ### Script asset discovery and cooking
 
@@ -205,13 +247,37 @@ Joints, mesh/compound colliders and height fields are not implemented.
   attachment.
 - Runtime registers ScriptSet as a scene component. Its ScriptReference values
   store up to 64 unique logical URIs in deterministic attachment order; disabled
-  references are ignored. advance attaches newly referenced scripts and
-  orderly detaches removed, disabled or replaced references. Package-managed
-  scripts are distinct from direct ScriptHost attachments. Missing packages,
-  missing URIs, source tampering and shutdown failures are explicit errors.
+  references are ignored. advance verifies/loads all newly referenced assets,
+  batch-validates and attaches them, then orderly detaches removed, disabled or
+  replaced references. If old-script shutdown fails, the new attachments stay
+  recorded and are not duplicated on retry; the old attachment remains for
+  orderly shutdown retry. Package-managed scripts are distinct from direct
+  ScriptHost attachments. Missing packages, missing URIs, source tampering and
+  shutdown failures are explicit errors.
 - Portable standard filesystem APIs cannot provide a race-free directory walk
   against a concurrently hostile writer. Source and package trees must remain
   stable while discovery/loading runs; symlinks are rejected.
+
+## Current verification environment
+
+The current development host is Linux x86_64 with Intel and NVIDIA Vulkan
+ICDs, an active Wayland desktop session and the Khronos validation layer.
+`rustup` is installed; the local toolchain currently has only the
+`x86_64-unknown-linux-gnu` target. The eight ignored Vulkan integration tests
+were explicitly run with validation enabled on the NVIDIA GeForce 940MX:
+offscreen rendering/readback, HDR environment upload, four runtime scene/PBR
+pipeline tests, SSAO compute/readback, and Wayland swapchain/depth presentation
+all passed. The Wayland swapchain test submitted and presented a frame without
+validation errors. The dedicated GitHub Actions workflow now uses a headless
+Weston Wayland compositor rather than Xvfb/X11. Windows and macOS quality
+checks are run through GitHub Actions; those runners are not reproduced on
+this Linux host. This local report does not establish physical-GPU coverage on
+other vendors or platforms.
+
+The current repository also has no GUI framework dependency. The editor
+executable remains a CLI tool; adding a graphical editor requires selecting
+and integrating an actual GUI architecture rather than treating the existing
+play-session model as a graphical interface.
 
 ## Backend evaluation
 
@@ -227,10 +293,32 @@ supported desktop targets.
 
 - Add joints, mesh/compound colliders and height fields only when their public
   scene/physics contracts are specified.
-- Connect RuntimeSimulation to packaged startup, PlatformEventLoop, renderer
-  frame submission and editor play mode; add automatic package rebuild
-  scheduling and editor diagnostics integration.
-- Add hard deadlines for native host calls, native API quotas and a documented
-  trusted/untrusted script policy.
-- Add running hot reload with explicit state migration, if required by product
-  behavior.
+- Connect runtime scene rendering to Vulkan: populate/import the runtime asset
+  cache, create the PBR render target and descriptor resources, connect camera
+  and ECS mesh/material extraction to draw-list generation, and submit those
+  draws from the packaged runtime. Persistent mesh GPU residency is now
+  supported by device-owning buffers and VulkanSceneMeshes, but is not yet
+  integrated into the runtime application's frame loop. Add scene/play controls
+  and a graphical diagnostics window to the editor;
+  EditorPlaySession currently supplies the simulation/package/diagnostics
+  orchestration API, while the editor executable still exposes a standalone
+  watch-scripts CLI rather than a GUI.
+- Add hard deadlines for native host calls and process isolation before
+  supporting untrusted scripts. The scripting README now defines the current
+  trust policy: only developer-controlled trusted project scripts may execute
+  in-process; cooked-package integrity is not publisher authentication. The
+  4,096-operation per-callback host API quota and component snapshot
+  entity/serialized-byte limits are implemented, but they do not provide a
+  complete bound on Rust heap usage for every host operation.
+- The package-generation replacement path now verifies/loads every currently
+  attached ScriptSet asset before shutdown, then prepares every migrated VM
+  before swapping the group. Failed migration keeps the previous package and
+  all old attachments (shutdown) available for retry; successful replacement
+  preserves attachment IDs and reports replacement-start diagnostics. ScriptSet
+  synchronization verifies and loads every newly requested package asset,
+  then uses ScriptHost::attach_many to validate and attach the complete new set
+  before retiring stale attachments. A shutdown failure retains the old set
+  while the already-recorded new set remains attached; retries do not duplicate
+  new attachments. Missing/corrupt assets and invalid batch entries leave the
+  previous set untouched. The method is convergent rather than a strict atomic
+  transaction across arbitrary user shutdown callbacks.

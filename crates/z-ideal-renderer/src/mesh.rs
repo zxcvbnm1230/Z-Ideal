@@ -25,21 +25,21 @@ pub struct MeshVertex {
 }
 
 /// Owns GPU vertex/index buffers for one imported triangle primitive.
-pub struct MeshGpu<'device> {
-    vertex_buffer: VulkanBuffer<'device>,
-    index_buffer: VulkanBuffer<'device>,
+pub struct MeshGpu {
+    vertex_buffer: VulkanBuffer<'static>,
+    index_buffer: VulkanBuffer<'static>,
     vertex_count: u32,
     index_count: u32,
 }
 
-impl<'device> MeshGpu<'device> {
+impl MeshGpu {
     /// Validates and uploads one glTF triangle primitive using host-visible upload memory.
     ///
     /// Upload buffers are directly host-visible. This avoids hidden staging submissions;
     /// callers must establish any required host-write-to-vertex/index-read dependency
     /// before drawing, as with every other upload buffer in the renderer API.
     pub fn upload(
-        device: &'device VulkanDevice,
+        device: &VulkanDevice,
         primitive: &ImportedPrimitive,
     ) -> Result<Self, MeshUploadError> {
         if primitive.mode != PrimitiveTopology::Triangles {
@@ -71,7 +71,7 @@ impl<'device> MeshGpu<'device> {
         let index_size =
             u64::try_from(index_bytes.len()).map_err(|_| MeshUploadError::BufferSizeOverflow)?;
 
-        let mut vertex_buffer = VulkanBuffer::new(
+        let mut vertex_buffer = VulkanBuffer::new_owned(
             device,
             BufferConfig {
                 size: vertex_size,
@@ -80,7 +80,7 @@ impl<'device> MeshGpu<'device> {
             },
         )?;
         vertex_buffer.write(0, &vertex_bytes)?;
-        let mut index_buffer = VulkanBuffer::new(
+        let mut index_buffer = VulkanBuffer::new_owned(
             device,
             BufferConfig {
                 size: index_size,
@@ -100,12 +100,12 @@ impl<'device> MeshGpu<'device> {
 
     /// Returns the vertex buffer for command recording.
     #[must_use]
-    pub const fn vertex_buffer(&self) -> &VulkanBuffer<'device> {
+    pub const fn vertex_buffer(&self) -> &VulkanBuffer<'static> {
         &self.vertex_buffer
     }
     /// Returns the index buffer for command recording.
     #[must_use]
-    pub const fn index_buffer(&self) -> &VulkanBuffer<'device> {
+    pub const fn index_buffer(&self) -> &VulkanBuffer<'static> {
         &self.index_buffer
     }
     /// Returns the number of uploaded vertices.
@@ -131,7 +131,7 @@ impl<'device> MeshGpu<'device> {
     /// supplied view-projection and model matrices are multiplied on the CPU and
     /// uploaded as that matrix. The caller remains responsible for the render pass,
     /// viewport/scissor, and host-write-to-vertex-input synchronization.
-    pub fn record_draw<'recording, 'pool>(
+    pub fn record_draw<'device, 'recording, 'pool>(
         &'recording self,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
         layout: &'recording VulkanPipelineLayout<'_, 'device>,
@@ -160,7 +160,7 @@ impl<'device> MeshGpu<'device> {
     /// The pipeline must expose a 128-byte vertex-stage push-constant range at offset zero:
     /// column-major MVP followed by column-major model matrix. This allows the vertex shader
     /// to transform positions and normals independently for world-space PBR lighting.
-    pub fn record_draw_pbr<'recording, 'pool>(
+    pub fn record_draw_pbr<'device, 'recording, 'pool>(
         &'recording self,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
         layout: &'recording VulkanPipelineLayout<'_, 'device>,

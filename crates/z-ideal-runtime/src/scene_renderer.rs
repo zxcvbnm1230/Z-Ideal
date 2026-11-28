@@ -53,7 +53,7 @@ impl<'pipeline, 'layouts, 'device> VulkanSceneRenderer<'pipeline, 'layouts, 'dev
         layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
         vertex_shader: &'pipeline VulkanShaderModule<'device>,
         fragment_shader: &'pipeline VulkanShaderModule<'device>,
-        render_pass: &'pipeline VulkanRenderPass<'device>,
+        render_pass: &'pipeline VulkanRenderPass,
         base_config: &GraphicsPipelineConfig,
     ) -> Result<Self, VulkanSceneRendererError> {
         let color_attachment_count = render_pass
@@ -114,7 +114,7 @@ impl<'pipeline, 'layouts, 'device> VulkanSceneRenderer<'pipeline, 'layouts, 'dev
     /// buffer rather than submitting a partially recorded frame.
     pub fn record<'recording, 'pool, F>(
         &'recording self,
-        meshes: &'recording VulkanSceneMeshes<'device>,
+        meshes: &'recording VulkanSceneMeshes,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
         scene_descriptor: DescriptorSetLeaseRef<'recording>,
