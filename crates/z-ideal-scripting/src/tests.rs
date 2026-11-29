@@ -290,7 +290,8 @@ mod scene_binding_tests {
 
     #[test]
     fn host_api_operations_are_bounded_per_callback_and_discard_commands() {
-        let mut script = load(
+        let mut script = ScriptInstance::load(
+            "scene_bindings.lua",
             r#"
             return {
                 start = function(self, engine)
@@ -302,7 +303,12 @@ mod scene_binding_tests {
                 end
             }
         "#,
-        );
+            ScriptConfig {
+                time_budget: std::time::Duration::from_secs(5),
+                ..ScriptConfig::default()
+            },
+        )
+        .expect("load script with a generous wall-clock budget");
         let mut world = World::new();
         let error = script
             .start_with_world(&mut world)
@@ -984,6 +990,66 @@ mod prefab_binding_tests {
     }
 
     #[test]
+    fn prefab_api_rejects_unknown_names_and_source_entity_ids() {
+        let mut missing_name = load(
+            r#"return { start = function(self, engine) engine.prefabs.instantiate("missing") end }"#,
+        );
+        let mut world = World::new();
+        assert!(matches!(
+            missing_name.start_with_world(&mut world),
+            Err(ScriptError::Execution { .. })
+        ));
+        assert!(world.entities().is_empty());
+
+        let mut unknown_source = load(
+            r#"
+            return {
+                start = function(self, engine)
+                    self.instance = engine.prefabs.instantiate("crate")
+                end,
+                update = function(self, dt, engine)
+                    engine.prefabs.entity(self.instance, 999)
+                end
+            }
+            "#,
+        );
+        unknown_source
+            .register_prefab("crate", prefab())
+            .expect("register prefab");
+        unknown_source
+            .start_with_world(&mut world)
+            .expect("instantiate prefab");
+        assert!(matches!(
+            unknown_source.update_with_world(&mut world, 0.016),
+            Err(ScriptError::Execution { .. })
+        ));
+        assert_eq!(world.entities().len(), 1);
+    }
+
+    #[test]
+    fn prefab_destroy_rejects_a_ticket_before_instantiation_commits() {
+        let mut script = load(
+            r#"
+            return {
+                start = function(self, engine)
+                    local ticket = engine.prefabs.instantiate("crate")
+                    engine.prefabs.destroy(ticket)
+                end
+            }
+            "#,
+        );
+        script
+            .register_prefab("crate", prefab())
+            .expect("register prefab");
+        let mut world = World::new();
+        assert!(matches!(
+            script.start_with_world(&mut world),
+            Err(ScriptError::Execution { .. })
+        ));
+        assert!(world.entities().is_empty());
+    }
+
+    #[test]
     fn prefab_registry_rejects_duplicate_names() {
         let mut script = load("return {}");
         script.register_prefab("crate", prefab()).expect("register");
@@ -1576,8 +1642,19 @@ mod time_budget_tests {
 #[cfg(test)]
 mod scene_api_boundary_tests {
     use super::{ScriptConfig, ScriptError, ScriptInstance};
+    use serde::{Deserialize, Serialize};
     use z_ideal_math::Transform;
-    use z_ideal_scene::World;
+    use z_ideal_scene::{Component, World};
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BoundaryCounter {
+        value: u32,
+    }
+
+    impl Component for BoundaryCounter {
+        const ID: &'static str = "test.script_boundary_counter";
+    }
 
     fn load(source: &str) -> ScriptInstance {
         ScriptInstance::load("scene_api_boundaries.lua", source, ScriptConfig::default())
@@ -1660,6 +1737,101 @@ mod scene_api_boundary_tests {
                 Err(ScriptError::Execution { .. })
             ));
             assert!(world.entities().is_empty());
+        }
+    }
+
+    #[test]
+    fn entity_api_detaches_parent_links_when_parent_is_nil() {
+        let mut script = load(
+            r#"
+            return {
+                start = function(self, engine)
+                    self.parent = engine.entities.spawn()
+                    self.child = engine.entities.spawn()
+                    engine.entities.set_parent(self.child, self.parent)
+                end,
+                update = function(self, dt, engine)
+                    engine.entities.set_parent(self.child, nil)
+                end
+            }
+            "#,
+        );
+        let mut world = World::new();
+        script
+            .start_with_world(&mut world)
+            .expect("create hierarchy");
+        let entities = world.entities();
+        assert_eq!(world.parent_of(entities[1]), Some(entities[0]));
+        script
+            .update_with_world(&mut world, 0.016)
+            .expect("detach child");
+        assert_eq!(world.parent_of(entities[1]), None);
+    }
+
+    #[test]
+    fn transform_get_returns_nil_for_pending_and_entities_without_transform() {
+        let mut script = load(
+            r#"
+            return {
+                start = function(self, engine)
+                    self.entity = engine.entities.spawn()
+                    assert(engine.transforms.get(self.entity) == nil)
+                end,
+                update = function(self, dt, engine)
+                    assert(engine.transforms.get(self.entity) == nil)
+                end
+            }
+            "#,
+        );
+        let mut world = World::new();
+        world
+            .register_component::<Transform>()
+            .expect("register Transform");
+        script.start_with_world(&mut world).expect("start");
+        assert_eq!(world.entities().len(), 1);
+        script
+            .update_with_world(&mut world, 0.016)
+            .expect("read absent transform");
+    }
+
+    #[test]
+    fn component_reads_and_removals_reject_stale_entity_handles() {
+        for (operation, expected_command_error) in [
+            (
+                r#"engine.components.get(self.entity, "test.script_boundary_counter")"#,
+                false,
+            ),
+            (
+                r#"engine.components.set(self.entity, "test.script_boundary_counter", { value = 4 })"#,
+                true,
+            ),
+            (
+                r#"engine.components.remove(self.entity, "test.script_boundary_counter")"#,
+                true,
+            ),
+        ] {
+            let source = format!(
+                "return {{ start = function(self, engine) self.entity = engine.entities.spawn() end, update = function(self, dt, engine) {operation} end }}"
+            );
+            let mut script = load(&source);
+            script
+                .register_component::<BoundaryCounter>()
+                .expect("register script component");
+            let mut world = World::new();
+            world
+                .register_component::<BoundaryCounter>()
+                .expect("register world component");
+            script.start_with_world(&mut world).expect("start");
+            let entity = world.entities()[0];
+            world.despawn(entity).expect("externally despawn entity");
+            let error = script
+                .update_with_world(&mut world, 0.016)
+                .expect_err("stale component target must fail");
+            if expected_command_error {
+                assert!(matches!(error, ScriptError::CommandApplication { .. }));
+            } else {
+                assert!(matches!(error, ScriptError::Execution { .. }));
+            }
         }
     }
 }

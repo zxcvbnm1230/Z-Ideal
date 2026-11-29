@@ -179,6 +179,12 @@ impl<'device> VulkanBuffer<'device> {
         self.location
     }
 
+    /// Returns the buffer usage flags supplied at creation.
+    #[must_use]
+    pub const fn usage(&self) -> vk::BufferUsageFlags {
+        self.usage
+    }
+
     /// Returns the actual Vulkan memory properties selected for the allocation.
     #[must_use]
     pub const fn memory_properties(&self) -> vk::MemoryPropertyFlags {

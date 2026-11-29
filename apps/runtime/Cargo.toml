@@ -7,7 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ash.workspace = true
 z-ideal-runtime = { path = "../../crates/z-ideal-runtime" }
+z-ideal-assets = { path = "../../crates/z-ideal-assets" }
+z-ideal-math = { path = "../../crates/z-ideal-math" }
+z-ideal-scene = { path = "../../crates/z-ideal-scene" }
 z-ideal-core = { path = "../../crates/z-ideal-core" }
 z-ideal-platform = { path = "../../crates/z-ideal-platform" }
 z-ideal-renderer = { path = "../../crates/z-ideal-renderer" }

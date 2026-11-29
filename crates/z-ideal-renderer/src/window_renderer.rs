@@ -3,16 +3,17 @@ use ash::vk;
 use winit::window::Window;
 
 use crate::{
-    CommandPoolConfig, FrameStart, RenderPassAttachmentConfig, RenderPassAttachmentReference,
-    RenderPassConfig, RenderPassDependency, RenderPassSubpassConfig, SwapchainConfig,
-    VulkanCommandPool, VulkanConfig, VulkanContext, VulkanError, VulkanFrameScheduler, VulkanQueue,
-    VulkanRenderPass, VulkanSwapchainFramebuffer,
+    CommandPoolConfig, FrameStart, ImageConfig, ImageViewConfig, RenderPassAttachmentConfig,
+    RenderPassAttachmentReference, RenderPassConfig, RenderPassDependency, RenderPassSubpassConfig,
+    SwapchainConfig, VulkanCommandBuffer, VulkanCommandPool, VulkanConfig, VulkanContext,
+    VulkanError, VulkanFrameScheduler, VulkanImage, VulkanQueue, VulkanRenderPass,
+    VulkanSwapchainFramebuffer,
 };
 
 /// Outcome of attempting to render one window frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowFrameResult {
-    /// A clear-only frame was submitted and queued for presentation.
+    /// A frame was submitted and queued for presentation.
     Presented,
     /// The swapchain was recreated; the caller should request another redraw.
     Recreated,
@@ -22,16 +23,38 @@ pub enum WindowFrameResult {
     Skipped,
 }
 
-/// Owns all persistent Vulkan presentation state for one native window.
+/// Backend-neutral callbacks for recording work into an acquired window frame.
+pub trait WindowFrameRecorder<'device> {
+    /// Error type returned by the caller's recording implementation.
+    type Error: From<VulkanError>;
+    /// Value produced after recording the frame's scene pass.
+    type Output;
+
+    /// Records resource barriers, begins/ends the render pass, and records scene draws.
+    fn record_frame<'frame, 'pool, 'render_pass, 'swapchain>(
+        &'frame mut self,
+        recording: &mut crate::CommandBufferRecording<'frame, 'pool, 'device>,
+        framebuffer: &'frame crate::VulkanSwapchainFramebuffer<'render_pass, 'swapchain, 'device>,
+        clear_values: &[vk::ClearValue],
+    ) -> Result<Self::Output, Self::Error>
+    where
+        'render_pass: 'frame,
+        'swapchain: 'frame;
+}
+
+/// Owns persistent Vulkan presentation state for one native window.
 ///
-/// The renderer currently clears the swapchain image to a supplied color. Scene draw
-/// submission is a separate integration layer; this type deliberately does not claim
-/// that ECS meshes or materials are rendered.
+/// The frame recorder interface accepts backend-specific scene extraction and draw
+/// submission while keeping swapchain acquisition, depth attachment, synchronization,
+/// submission and presentation centralized here.
 pub struct VulkanWindowRenderer {
     context: VulkanContext,
     swapchain: crate::VulkanSwapchain,
     scheduler: VulkanFrameScheduler,
     render_pass: VulkanRenderPass,
+    depth_image: VulkanImage<'static>,
+    command_pool: VulkanCommandPool<'static>,
+    command_buffer: vk::CommandBuffer,
     drawable_extent: [u32; 2],
 }
 
@@ -50,14 +73,54 @@ impl VulkanWindowRenderer {
         let swapchain = context.create_swapchain([size.width, size.height], swapchain_config)?;
         let scheduler = VulkanFrameScheduler::new(context.device_owner(), 1)?;
         let format = swapchain.format().ok_or(VulkanError::MissingSwapchain)?;
-        let render_pass = create_clear_render_pass(context.device(), format)?;
+        let render_pass = create_window_render_pass(context.device(), format)?;
+        let depth_image = create_depth_image(context.device(), [size.width, size.height])?;
+        let command_pool =
+            VulkanCommandPool::new_owned(context.device_owner(), CommandPoolConfig::default())?;
+        let command_buffer = command_pool.allocate_primary()?.handle();
         Ok(Self {
             context,
             swapchain,
             scheduler,
             render_pass,
+            depth_image,
+            command_pool,
+            command_buffer,
             drawable_extent: [size.width, size.height],
         })
+    }
+
+    /// Clones shared logical-device ownership for persistent resources that outlive a frame.
+    #[must_use]
+    pub fn device_owner(&self) -> std::sync::Arc<crate::VulkanDevice> {
+        self.context.device_owner()
+    }
+
+    /// Creates a render-pass-compatible scene pass on the same device.
+    ///
+    /// The returned pass has the same color/depth attachment contract as the window pass,
+    /// allowing pipeline objects to be built without borrowing the window renderer itself.
+    pub fn create_compatible_scene_render_pass(&self) -> Result<VulkanRenderPass, VulkanError> {
+        let format = self
+            .swapchain
+            .format()
+            .ok_or(VulkanError::MissingSwapchain)?;
+        create_window_render_pass(self.context.device(), format)
+    }
+
+    /// Returns validation-layer warnings and errors received by this window renderer.
+    pub fn validation_messages(&self) -> Result<Vec<crate::ValidationMessage>, VulkanError> {
+        self.context.instance().validation_messages()
+    }
+
+    /// Returns the current drawable swapchain extent in pixels.
+    ///
+    /// Either dimension is zero while presentation is suspended for a minimized
+    /// window. Scene renderers should use this value to construct matching dynamic
+    /// viewport and scissor state after resize/recreation.
+    #[must_use]
+    pub const fn drawable_extent(&self) -> [u32; 2] {
+        self.drawable_extent
     }
 
     /// Returns the selected physical device metadata.
@@ -77,69 +140,136 @@ impl VulkanWindowRenderer {
         if extent == self.drawable_extent && self.swapchain.is_ready() {
             return Ok(WindowFrameResult::Skipped);
         }
+        let replacement_depth = create_depth_image(self.context.device(), extent)?;
         self.swapchain.recreate(extent)?;
+        self.depth_image = replacement_depth;
         self.drawable_extent = extent;
         Ok(WindowFrameResult::Recreated)
     }
 
-    /// Records a clear-only render pass, submits it, and queues the image for presentation.
-    ///
-    /// Submission completion is waited before returning. This intentionally starts with
-    /// one frame in flight to keep command-pool and resource lifetimes explicit; asynchronous
-    /// multi-frame overlap can be added without changing swapchain ownership.
+    /// Records a clear-only frame, submits it, and queues the image for presentation.
     pub fn render_clear_frame(
         &mut self,
         clear_color: [f32; 4],
     ) -> Result<WindowFrameResult, VulkanError> {
+        struct ClearRecorder;
+        impl<'device> WindowFrameRecorder<'device> for ClearRecorder {
+            type Error = VulkanError;
+            type Output = ();
+            fn record_frame<'frame, 'pool, 'render_pass, 'swapchain>(
+                &'frame mut self,
+                recording: &mut crate::CommandBufferRecording<'frame, 'pool, 'device>,
+                framebuffer: &'frame crate::VulkanSwapchainFramebuffer<
+                    'render_pass,
+                    'swapchain,
+                    'device,
+                >,
+                clear_values: &[vk::ClearValue],
+            ) -> Result<Self::Output, Self::Error>
+            where
+                'render_pass: 'frame,
+                'swapchain: 'frame,
+            {
+                recording.begin_swapchain_render_pass(
+                    framebuffer.render_pass(),
+                    framebuffer,
+                    clear_values,
+                )?;
+                recording.end_render_pass()?;
+                Ok(())
+            }
+        }
+        self.render_frame_with(clear_color, &mut ClearRecorder)
+            .map(|(result, _)| result)
+    }
+
+    /// Records caller-provided work into the actual acquired swapchain frame.
+    ///
+    /// The recorder owns the complete render-pass recording step, including resource
+    /// barriers, draw submission, and ending the render pass. If it fails, the command
+    /// buffer is discarded and the scheduler retains the acquired image for a later retry.
+    /// The caller must keep every referenced GPU resource alive through submission.
+    pub fn render_frame_with<'device, R: WindowFrameRecorder<'device>>(
+        &'device mut self,
+        clear_color: [f32; 4],
+        recorder: &mut R,
+    ) -> Result<(WindowFrameResult, Option<R::Output>), R::Error> {
         if self.drawable_extent[0] == 0 || self.drawable_extent[1] == 0 {
-            return Ok(WindowFrameResult::Suspended);
+            return Ok((WindowFrameResult::Suspended, None));
         }
         if clear_color.iter().any(|channel| !channel.is_finite()) {
-            return Err(VulkanError::InvalidClearColor);
+            return Err(R::Error::from(VulkanError::InvalidClearColor));
         }
 
-        let ticket = match self.scheduler.begin_frame(&self.swapchain, u64::MAX)? {
+        let ticket = match self
+            .scheduler
+            .begin_frame(&self.swapchain, u64::MAX)
+            .map_err(R::Error::from)?
+        {
             FrameStart::Ready(ticket) => ticket,
             FrameStart::OutOfDate => {
-                self.swapchain.recreate(self.drawable_extent)?;
-                return Ok(WindowFrameResult::Recreated);
+                self.swapchain
+                    .recreate(self.drawable_extent)
+                    .map_err(R::Error::from)?;
+                return Ok((WindowFrameResult::Recreated, None));
             }
-            FrameStart::Timeout | FrameStart::Pending => return Ok(WindowFrameResult::Skipped),
+            FrameStart::Timeout | FrameStart::Pending => {
+                return Ok((WindowFrameResult::Skipped, None));
+            }
         };
 
         let acquired_suboptimal = ticket.is_suboptimal();
-        let present = {
-            let framebuffer = VulkanSwapchainFramebuffer::new(
+        let (present, output) = {
+            let depth_view = self
+                .depth_image
+                .create_view(ImageViewConfig {
+                    aspect: vk::ImageAspectFlags::DEPTH,
+                    ..ImageViewConfig::default()
+                })
+                .map_err(R::Error::from)?;
+            let depth_attachments = [&depth_view];
+            let framebuffer = VulkanSwapchainFramebuffer::with_attachments(
                 &self.render_pass,
                 &self.swapchain,
                 ticket.image_index(),
-            )?;
-            let command_pool =
-                VulkanCommandPool::new(self.context.device(), CommandPoolConfig::default())?;
-            let mut command_buffer = command_pool.allocate_primary()?;
-            let mut recording =
-                command_buffer.begin(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
-            let clear_values = [vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: clear_color,
+                0,
+                &depth_attachments,
+            )
+            .map_err(R::Error::from)?;
+            let mut command_buffer =
+                VulkanCommandBuffer::from_existing(&self.command_pool, self.command_buffer);
+            let mut recording = command_buffer
+                .begin(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
+                .map_err(R::Error::from)?;
+            let clear_values = [
+                vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: clear_color,
+                    },
                 },
-            }];
-            recording.begin_swapchain_render_pass(
-                &self.render_pass,
-                &framebuffer,
-                &clear_values,
-            )?;
-            recording.end_render_pass()?;
-            let executable = recording.end()?;
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                },
+            ];
+            let output = recorder.record_frame(&mut recording, &framebuffer, &clear_values)?;
+            let executable = recording.end().map_err(R::Error::from)?;
             let queue = VulkanQueue::graphics(self.context.device());
-            let (present, mut submission) = ticket.submit_and_present(&queue, executable)?;
-            if submission.wait(u64::MAX)? != crate::FenceWaitResult::Signaled {
+            let (present, mut submission) = ticket
+                .submit_and_present(&queue, executable)
+                .map_err(R::Error::from)?;
+            if submission.wait(u64::MAX).map_err(R::Error::from)?
+                != crate::FenceWaitResult::Signaled
+            {
                 return Err(VulkanError::Api {
                     operation: "wait for submitted Vulkan window frame",
                     result: vk::Result::TIMEOUT,
-                });
+                }
+                .into());
             }
-            present
+            (present, output)
         };
         if acquired_suboptimal
             || matches!(
@@ -148,35 +278,77 @@ impl VulkanWindowRenderer {
                     | crate::PresentResult::Presented { suboptimal: true }
             )
         {
-            self.swapchain.recreate(self.drawable_extent)?;
-            return Ok(WindowFrameResult::Recreated);
+            self.swapchain
+                .recreate(self.drawable_extent)
+                .map_err(R::Error::from)?;
+            return Ok((WindowFrameResult::Recreated, Some(output)));
         }
-        Ok(WindowFrameResult::Presented)
+        Ok((WindowFrameResult::Presented, Some(output)))
     }
 }
 
-fn create_clear_render_pass(
+fn create_depth_image(
+    device: &crate::VulkanDevice,
+    extent: [u32; 2],
+) -> Result<VulkanImage<'static>, VulkanError> {
+    VulkanImage::new_owned(
+        device,
+        ImageConfig {
+            image_type: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D {
+                width: extent[0],
+                height: extent[1],
+                depth: 1,
+            },
+            format: vk::Format::D32_SFLOAT,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            flags: vk::ImageCreateFlags::empty(),
+        },
+    )
+}
+
+fn create_window_render_pass(
     device: &crate::VulkanDevice,
     format: vk::Format,
 ) -> Result<VulkanRenderPass, VulkanError> {
     VulkanRenderPass::new(
         device,
         RenderPassConfig {
-            attachments: vec![RenderPassAttachmentConfig {
-                format,
-                samples: vk::SampleCountFlags::TYPE_1,
-                load_op: vk::AttachmentLoadOp::CLEAR,
-                store_op: vk::AttachmentStoreOp::STORE,
-                stencil_load_op: vk::AttachmentLoadOp::DONT_CARE,
-                stencil_store_op: vk::AttachmentStoreOp::DONT_CARE,
-                initial_layout: vk::ImageLayout::UNDEFINED,
-                final_layout: vk::ImageLayout::PRESENT_SRC_KHR,
-            }],
+            attachments: vec![
+                RenderPassAttachmentConfig {
+                    format,
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    load_op: vk::AttachmentLoadOp::CLEAR,
+                    store_op: vk::AttachmentStoreOp::STORE,
+                    stencil_load_op: vk::AttachmentLoadOp::DONT_CARE,
+                    stencil_store_op: vk::AttachmentStoreOp::DONT_CARE,
+                    initial_layout: vk::ImageLayout::UNDEFINED,
+                    final_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+                },
+                RenderPassAttachmentConfig {
+                    format: vk::Format::D32_SFLOAT,
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    load_op: vk::AttachmentLoadOp::CLEAR,
+                    store_op: vk::AttachmentStoreOp::DONT_CARE,
+                    stencil_load_op: vk::AttachmentLoadOp::DONT_CARE,
+                    stencil_store_op: vk::AttachmentStoreOp::DONT_CARE,
+                    initial_layout: vk::ImageLayout::UNDEFINED,
+                    final_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                },
+            ],
             subpasses: vec![RenderPassSubpassConfig {
                 color_attachments: vec![RenderPassAttachmentReference {
                     attachment: 0,
                     layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 }],
+                depth_stencil_attachment: Some(RenderPassAttachmentReference {
+                    attachment: 1,
+                    layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                }),
                 ..RenderPassSubpassConfig::default()
             }],
             dependencies: vec![RenderPassDependency {

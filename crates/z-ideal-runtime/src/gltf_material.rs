@@ -1,8 +1,9 @@
 //! Runtime-side descriptor contract for standard glTF metallic-roughness materials.
 use ash::vk;
+use std::{collections::BTreeMap, rc::Rc};
 use thiserror::Error;
 use z_ideal_assets::{
-    GltfImport, ImagePixelFormat, ImportedImage, ImportedMaterial, ImportedTexture,
+    AssetUri, GltfImport, ImagePixelFormat, ImportedImage, ImportedMaterial, ImportedTexture,
     MaterialAlphaMode, TextureWrapMode,
 };
 use z_ideal_renderer::{
@@ -11,6 +12,9 @@ use z_ideal_renderer::{
     TextureUploadError, VulkanBuffer, VulkanDescriptorSet, VulkanDevice, VulkanError,
     VulkanImageView, VulkanSampler, VulkanTexture2D,
 };
+
+/// Byte size of the std140 material block shared with `gltf_pbr.frag`.
+pub const GLTF_MATERIAL_UNIFORM_SIZE: usize = 112;
 
 /// The exact std140-compatible material payload consumed by the glTF PBR shaders.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,6 +37,12 @@ pub struct GltfMaterialUniform {
     pub alpha_mode: u32,
     /// Whether the material is double-sided.
     pub double_sided: u32,
+    /// Clearcoat layer weight in the range 0..=1.
+    pub clearcoat_factor: f32,
+    /// Clearcoat microfacet roughness in the range 0.04..=1.
+    pub clearcoat_roughness_factor: f32,
+    /// Dielectric index of refraction; must be finite and within the supported range 1..=3.
+    pub ior: f32,
     /// UV set selected by the base-color texture.
     pub base_color_tex_coord: u32,
     /// UV set selected by the metallic-roughness texture.
@@ -61,6 +71,9 @@ impl From<&ImportedMaterial> for GltfMaterialUniform {
                 MaterialAlphaMode::Blend => 2,
             },
             double_sided: u32::from(material.double_sided),
+            clearcoat_factor: 0.0,
+            clearcoat_roughness_factor: 0.2,
+            ior: 1.5,
             base_color_tex_coord: material.base_color_tex_coord,
             metallic_roughness_tex_coord: material.metallic_roughness_tex_coord,
             normal_tex_coord: material.normal_tex_coord,
@@ -68,6 +81,67 @@ impl From<&ImportedMaterial> for GltfMaterialUniform {
             emissive_tex_coord: material.emissive_tex_coord,
         }
     }
+}
+
+fn validate_material_uniform(uniform: GltfMaterialUniform) -> Result<(), GltfMaterialError> {
+    let finite = uniform
+        .base_color_factor
+        .into_iter()
+        .chain(uniform.emissive_factor)
+        .chain([
+            uniform.alpha_cutoff,
+            uniform.metallic_factor,
+            uniform.roughness_factor,
+            uniform.normal_scale,
+            uniform.occlusion_strength,
+            uniform.clearcoat_factor,
+            uniform.clearcoat_roughness_factor,
+            uniform.ior,
+        ])
+        .all(f32::is_finite);
+    let base_color_valid = uniform
+        .base_color_factor
+        .into_iter()
+        .all(|value| (0.0..=1.0).contains(&value));
+    let emissive_valid = uniform
+        .emissive_factor
+        .into_iter()
+        .all(|value| value >= 0.0);
+    let scalar_ranges_valid = (0.0..=1.0).contains(&uniform.alpha_cutoff)
+        && (0.0..=1.0).contains(&uniform.metallic_factor)
+        && (0.0..=1.0).contains(&uniform.roughness_factor)
+        && uniform.normal_scale >= 0.0
+        && (0.0..=1.0).contains(&uniform.occlusion_strength)
+        && (0.0..=1.0).contains(&uniform.clearcoat_factor)
+        && (0.04..=1.0).contains(&uniform.clearcoat_roughness_factor)
+        && (1.0..=3.0).contains(&uniform.ior);
+    let flags_valid = uniform.alpha_mode <= 2 && uniform.double_sided <= 1;
+    let texture_coordinates_valid = [
+        uniform.base_color_tex_coord,
+        uniform.metallic_roughness_tex_coord,
+        uniform.normal_tex_coord,
+        uniform.occlusion_tex_coord,
+        uniform.emissive_tex_coord,
+    ]
+    .into_iter()
+    .all(|set| set <= 1);
+    if !finite
+        || !base_color_valid
+        || !emissive_valid
+        || !scalar_ranges_valid
+        || !flags_valid
+        || !texture_coordinates_valid
+    {
+        return Err(GltfMaterialError::InvalidMaterialUniformValues);
+    }
+    Ok(())
+}
+
+fn validate_material_uniform_buffer_size(size: u64) -> Result<(), GltfMaterialError> {
+    if size < GLTF_MATERIAL_UNIFORM_SIZE as u64 {
+        return Err(GltfMaterialError::UniformBufferTooSmall);
+    }
+    Ok(())
 }
 
 fn validate_imported_material(material: &ImportedMaterial) -> Result<(), GltfMaterialError> {
@@ -174,9 +248,9 @@ fn validate_scene_uniform(scene: GltfPbrSceneUniform) -> Result<(), GltfMaterial
 }
 
 impl GltfMaterialUniform {
-    /// Encodes six 16-byte std140 vectors (96 bytes), without relying on Rust struct padding.
+    /// Encodes seven 16-byte std140 vectors (112 bytes), without relying on Rust struct padding.
     #[must_use]
-    pub fn to_std140_bytes(self) -> [u8; 96] {
+    pub fn to_std140_bytes(self) -> [u8; 112] {
         let vectors = [
             self.base_color_factor,
             [
@@ -194,8 +268,14 @@ impl GltfMaterialUniform {
             [0.0; 4],
             [0.0; 4],
             [0.0; 4],
+            [
+                self.clearcoat_factor,
+                self.clearcoat_roughness_factor,
+                self.ior,
+                0.0,
+            ],
         ];
-        let mut bytes = [0_u8; 96];
+        let mut bytes = [0_u8; 112];
         for (index, value) in vectors.into_iter().flatten().enumerate() {
             let offset = index * 4;
             bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
@@ -530,21 +610,215 @@ pub fn write_gltf_pbr_scene_descriptor<'set, 'resource, 'image, 'pool, 'layout, 
     ])?)
 }
 
-/// Owns the five GPU texture resources used by one glTF material.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MaterialTextureCacheKey {
+    source_uri: AssetUri,
+    texture_index: Option<usize>,
+    color_space: TextureColorSpace,
+    fallback_pixel: Option<[u8; 4]>,
+}
+
+/// Persistent, asset-scoped cache for glTF material textures.
 ///
-/// Textures are uploaded independently by semantic role. If one source texture is
-/// referenced by both sRGB and linear slots, it is decoded/uploaded twice with the
-/// required Vulkan formats. Missing slots receive explicit glTF-neutral 1x1 images.
+/// The cache owns shared Rust handles to GPU textures that retain logical-device
+/// ownership. A source texture is uploaded once per (asset URI, texture index,
+/// color-space) tuple, while missing semantic slots share neutral fallback textures
+/// when their pixel values and color spaces match. A cache is bound to one device.
+#[derive(Default)]
+pub struct GltfMaterialTextureCache {
+    device_identity: Option<usize>,
+    textures: BTreeMap<MaterialTextureCacheKey, Rc<VulkanTexture2D<'static>>>,
+}
+
+fn bind_texture_cache_device(
+    cached_identity: &mut Option<usize>,
+    requested_identity: usize,
+) -> Result<(), GltfMaterialError> {
+    if cached_identity.is_some_and(|identity| identity != requested_identity) {
+        return Err(GltfMaterialError::DeviceMismatch);
+    }
+    *cached_identity = Some(requested_identity);
+    Ok(())
+}
+
+impl GltfMaterialTextureCache {
+    /// Returns the number of unique semantic texture resources retained by this cache.
+    #[must_use]
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
+    /// Builds a material texture set using shared, persistent GPU texture resources.
+    ///
+    /// The first successful call binds this cache to `device`; later calls with a
+    /// different logical device return `DeviceMismatch`.
+    pub fn material_set(
+        &mut self,
+        device: &VulkanDevice,
+        source_uri: &AssetUri,
+        import: &GltfImport,
+        material: &ImportedMaterial,
+    ) -> Result<GltfMaterialTextureSet<'static>, GltfMaterialError> {
+        validate_imported_material(material)?;
+        for tex_coord in [
+            material.base_color_tex_coord,
+            material.metallic_roughness_tex_coord,
+            material.normal_tex_coord,
+            material.occlusion_tex_coord,
+            material.emissive_tex_coord,
+        ] {
+            if tex_coord > 1 {
+                return Err(GltfMaterialError::UnsupportedTextureCoordinateSet(
+                    tex_coord,
+                ));
+            }
+        }
+        bind_texture_cache_device(
+            &mut self.device_identity,
+            std::ptr::from_ref(device) as usize,
+        )?;
+
+        Ok(GltfMaterialTextureSet {
+            base_color: self.texture(
+                device,
+                source_uri,
+                import,
+                material.base_color_texture,
+                TextureColorSpace::Srgb,
+                [255, 255, 255, 255],
+            )?,
+            metallic_roughness: self.texture(
+                device,
+                source_uri,
+                import,
+                material.metallic_roughness_texture,
+                TextureColorSpace::Linear,
+                [255, 255, 255, 255],
+            )?,
+            normal: self.texture(
+                device,
+                source_uri,
+                import,
+                material.normal_texture,
+                TextureColorSpace::Linear,
+                [128, 128, 255, 255],
+            )?,
+            occlusion: self.texture(
+                device,
+                source_uri,
+                import,
+                material.occlusion_texture,
+                TextureColorSpace::Linear,
+                [255, 255, 255, 255],
+            )?,
+            emissive: self.texture(
+                device,
+                source_uri,
+                import,
+                material.emissive_texture,
+                TextureColorSpace::Srgb,
+                [0, 0, 0, 255],
+            )?,
+        })
+    }
+
+    /// Records uploads for every unique cached texture exactly once.
+    ///
+    /// Discard the command buffer and cache after any recording failure because
+    /// successful or partially recorded texture uploads cannot be replayed.
+    pub fn record_uploads<'recording, 'device>(
+        &'recording self,
+        recording: &mut CommandBufferRecording<'recording, '_, 'device>,
+    ) -> Result<(), GltfMaterialError> {
+        for texture in self.textures.values() {
+            texture.record_upload(recording)?;
+        }
+        Ok(())
+    }
+
+    fn texture(
+        &mut self,
+        device: &VulkanDevice,
+        source_uri: &AssetUri,
+        import: &GltfImport,
+        texture_index: Option<usize>,
+        color_space: TextureColorSpace,
+        fallback_pixel: [u8; 4],
+    ) -> Result<Rc<VulkanTexture2D<'static>>, GltfMaterialError> {
+        let key = MaterialTextureCacheKey {
+            source_uri: source_uri.clone(),
+            texture_index,
+            color_space,
+            fallback_pixel: texture_index.is_none().then_some(fallback_pixel),
+        };
+        if let Some(texture) = self.textures.get(&key) {
+            return Ok(Rc::clone(texture));
+        }
+
+        let texture = Rc::new(semantic_texture_owned(
+            device,
+            import,
+            texture_index,
+            color_space,
+            fallback_pixel,
+        )?);
+        self.textures.insert(key, Rc::clone(&texture));
+        Ok(texture)
+    }
+}
+
+fn semantic_texture_owned(
+    device: &VulkanDevice,
+    import: &GltfImport,
+    texture_index: Option<usize>,
+    color_space: TextureColorSpace,
+    fallback_pixel: [u8; 4],
+) -> Result<VulkanTexture2D<'static>, GltfMaterialError> {
+    if let Some(texture_index) = texture_index {
+        return Ok(VulkanTexture2D::from_import_owned(
+            device,
+            import,
+            texture_index,
+            color_space,
+        )?);
+    }
+    let image = ImportedImage {
+        width: 1,
+        height: 1,
+        format: ImagePixelFormat::Rgba8,
+        pixels: fallback_pixel.to_vec(),
+    };
+    let sampler = ImportedTexture {
+        source_image: 0,
+        mag_filter: None,
+        min_filter: None,
+        wrap_s: TextureWrapMode::Repeat,
+        wrap_t: TextureWrapMode::Repeat,
+    };
+    Ok(VulkanTexture2D::new_owned(
+        device,
+        &image,
+        &sampler,
+        color_space,
+    )?)
+}
+
+/// Retains the five GPU texture handles used by one glTF material.
+///
+/// A set created directly by `from_import` creates its own semantic resources; a set
+/// created by `GltfMaterialTextureCache::material_set` shares compatible cached
+/// resources. A source texture used in both sRGB and linear slots requires distinct
+/// Vulkan formats. Missing slots receive explicit glTF-neutral 1x1 images.
 pub struct GltfMaterialTextureSet<'device> {
-    base_color: VulkanTexture2D<'device>,
-    metallic_roughness: VulkanTexture2D<'device>,
-    normal: VulkanTexture2D<'device>,
-    occlusion: VulkanTexture2D<'device>,
-    emissive: VulkanTexture2D<'device>,
+    base_color: Rc<VulkanTexture2D<'device>>,
+    metallic_roughness: Rc<VulkanTexture2D<'device>>,
+    normal: Rc<VulkanTexture2D<'device>>,
+    occlusion: Rc<VulkanTexture2D<'device>>,
+    emissive: Rc<VulkanTexture2D<'device>>,
 }
 
 impl<'device> GltfMaterialTextureSet<'device> {
-    /// Creates the five semantic GPU textures for one imported material.
+    /// Creates the five semantic GPU texture handles for one imported material.
     pub fn from_import(
         device: &'device VulkanDevice,
         import: &GltfImport,
@@ -565,41 +839,41 @@ impl<'device> GltfMaterialTextureSet<'device> {
             }
         }
         Ok(Self {
-            base_color: semantic_texture(
+            base_color: Rc::new(semantic_texture(
                 device,
                 import,
                 material.base_color_texture,
                 TextureColorSpace::Srgb,
                 [255, 255, 255, 255],
-            )?,
-            metallic_roughness: semantic_texture(
+            )?),
+            metallic_roughness: Rc::new(semantic_texture(
                 device,
                 import,
                 material.metallic_roughness_texture,
                 TextureColorSpace::Linear,
                 [255, 255, 255, 255],
-            )?,
-            normal: semantic_texture(
+            )?),
+            normal: Rc::new(semantic_texture(
                 device,
                 import,
                 material.normal_texture,
                 TextureColorSpace::Linear,
                 [128, 128, 255, 255],
-            )?,
-            occlusion: semantic_texture(
+            )?),
+            occlusion: Rc::new(semantic_texture(
                 device,
                 import,
                 material.occlusion_texture,
                 TextureColorSpace::Linear,
                 [255, 255, 255, 255],
-            )?,
-            emissive: semantic_texture(
+            )?),
+            emissive: Rc::new(semantic_texture(
                 device,
                 import,
                 material.emissive_texture,
                 TextureColorSpace::Srgb,
                 [0, 0, 0, 255],
-            )?,
+            )?),
         })
     }
 
@@ -611,11 +885,23 @@ impl<'device> GltfMaterialTextureSet<'device> {
         &'recording self,
         recording: &mut CommandBufferRecording<'recording, '_, 'device>,
     ) -> Result<(), GltfMaterialError> {
-        self.base_color.record_upload(recording)?;
-        self.metallic_roughness.record_upload(recording)?;
-        self.normal.record_upload(recording)?;
-        self.occlusion.record_upload(recording)?;
-        self.emissive.record_upload(recording)?;
+        let mut uploaded = Vec::with_capacity(5);
+        for texture in [
+            &self.base_color,
+            &self.metallic_roughness,
+            &self.normal,
+            &self.occlusion,
+            &self.emissive,
+        ] {
+            if uploaded
+                .iter()
+                .any(|previous| Rc::ptr_eq(previous, texture))
+            {
+                continue;
+            }
+            texture.record_upload(recording)?;
+            uploaded.push(Rc::clone(texture));
+        }
         Ok(())
     }
 
@@ -766,6 +1052,14 @@ pub enum GltfMaterialError {
     /// A material pipeline requires at least one color attachment.
     #[error("glTF material pipeline requires at least one color attachment")]
     MissingColorAttachment,
+    /// A supplied material uniform contains non-finite or out-of-range material values.
+    #[error(
+        "material uniform contains non-finite or out-of-range factors, flags, or texture coordinates"
+    )]
+    InvalidMaterialUniformValues,
+    /// The cache was reused with a different Vulkan logical device.
+    #[error("glTF material texture cache cannot be shared between Vulkan devices")]
+    DeviceMismatch,
     /// A material texture selects a UV set beyond the uploaded UV0/UV1 attributes.
     #[error(
         "glTF material texture coordinate set {0} is unsupported; only UV0 and UV1 are uploaded"
@@ -782,7 +1076,7 @@ pub enum GltfMaterialError {
 /// Writes one glTF material's factors and five explicit texture resources to a descriptor set.
 ///
 /// Binding contract:
-/// - binding 0: one fragment-visible UNIFORM_BUFFER containing the 96-byte GltfMaterialUniform.
+/// - binding 0: one fragment-visible UNIFORM_BUFFER containing the 112-byte GltfMaterialUniform.
 /// - bindings 1..=5: one fragment-visible COMBINED_IMAGE_SAMPLER each, ordered
 ///   base-color, metallic-roughness, normal, occlusion, emissive.
 ///
@@ -790,16 +1084,28 @@ pub enum GltfMaterialError {
 /// texture images, views, and samplers. The returned lease borrows the set and all
 /// referenced resources. Keep it alive through command submission; renderer command
 /// submissions retain its lease through fence completion.
-pub fn write_gltf_material_descriptors<'set, 'resource, 'image, 'pool, 'layout, 'device>(
+///
+/// Use [`write_gltf_material_descriptors`] for the glTF-default Principled values, or
+/// supply an edited [`GltfMaterialUniform`] here to configure clearcoat and dielectric IOR.
+pub fn write_gltf_material_descriptors_with_uniform<
+    'set,
+    'resource,
+    'image,
+    'pool,
+    'layout,
+    'device,
+>(
     descriptor_set: &'set mut VulkanDescriptorSet<'pool, 'layout, 'device>,
     uniform_buffer: &'resource mut VulkanBuffer<'device>,
     material: &ImportedMaterial,
+    uniform: GltfMaterialUniform,
     textures: GltfMaterialTextureResources<'resource, 'image, 'device>,
 ) -> Result<
     DescriptorResourceLease<'set, 'resource, 'image, 'pool, 'layout, 'device>,
     GltfMaterialError,
 > {
     validate_imported_material(material)?;
+    validate_material_uniform(uniform)?;
     let layout = descriptor_set.layout().config();
     if layout.bindings.len() != 6
         || layout.bindings.iter().any(|binding| {
@@ -816,12 +1122,10 @@ pub fn write_gltf_material_descriptors<'set, 'resource, 'image, 'pool, 'layout, 
     {
         return Err(GltfMaterialError::DescriptorLayoutMismatch);
     }
-    if uniform_buffer.size() < 80 {
-        return Err(GltfMaterialError::UniformBufferTooSmall);
-    }
+    validate_material_uniform_buffer_size(uniform_buffer.size())?;
 
-    let uniform = GltfMaterialUniform::from(material).to_std140_bytes();
-    uniform_buffer.write(0, &uniform)?;
+    let uniform_bytes = uniform.to_std140_bytes();
+    uniform_buffer.write(0, &uniform_bytes)?;
 
     let mut writes = Vec::with_capacity(6);
     writes.push(DescriptorResourceWrite::Buffer(BufferDescriptorWrite {
@@ -829,7 +1133,7 @@ pub fn write_gltf_material_descriptors<'set, 'resource, 'image, 'pool, 'layout, 
         array_element: 0,
         buffer: uniform_buffer,
         offset: 0,
-        range: 80,
+        range: GLTF_MATERIAL_UNIFORM_SIZE as u64,
     }));
     for (index, texture) in textures.ordered().into_iter().enumerate() {
         writes.push(DescriptorResourceWrite::Image(ImageDescriptorWrite {
@@ -844,10 +1148,87 @@ pub fn write_gltf_material_descriptors<'set, 'resource, 'image, 'pool, 'layout, 
     Ok(descriptor_set.write_descriptors(&writes)?)
 }
 
+/// Writes a glTF material using default Principled controls (clearcoat 0, roughness 0.2, IOR 1.5).
+pub fn write_gltf_material_descriptors<'set, 'resource, 'image, 'pool, 'layout, 'device>(
+    descriptor_set: &'set mut VulkanDescriptorSet<'pool, 'layout, 'device>,
+    uniform_buffer: &'resource mut VulkanBuffer<'device>,
+    material: &ImportedMaterial,
+    textures: GltfMaterialTextureResources<'resource, 'image, 'device>,
+) -> Result<
+    DescriptorResourceLease<'set, 'resource, 'image, 'pool, 'layout, 'device>,
+    GltfMaterialError,
+> {
+    write_gltf_material_descriptors_with_uniform(
+        descriptor_set,
+        uniform_buffer,
+        material,
+        GltfMaterialUniform::from(material),
+        textures,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use z_ideal_assets::MaterialAlphaMode;
+
+    #[test]
+    fn material_texture_cache_rejects_reuse_across_logical_devices() {
+        let mut cached_identity = None;
+        assert!(bind_texture_cache_device(&mut cached_identity, 7).is_ok());
+        assert!(bind_texture_cache_device(&mut cached_identity, 7).is_ok());
+        assert!(matches!(
+            bind_texture_cache_device(&mut cached_identity, 9),
+            Err(GltfMaterialError::DeviceMismatch)
+        ));
+        assert_eq!(cached_identity, Some(7));
+    }
+
+    #[test]
+    fn material_texture_cache_keys_share_only_semantically_compatible_resources() {
+        let uri = AssetUri::new("models/material.gltf").expect("valid asset URI");
+        let source_texture = MaterialTextureCacheKey {
+            source_uri: uri.clone(),
+            texture_index: Some(3),
+            color_space: TextureColorSpace::Linear,
+            fallback_pixel: None,
+        };
+        let same_source_texture = source_texture.clone();
+        let srgb_texture = MaterialTextureCacheKey {
+            color_space: TextureColorSpace::Srgb,
+            ..source_texture.clone()
+        };
+        let other_asset = MaterialTextureCacheKey {
+            source_uri: AssetUri::new("models/other.gltf").expect("valid asset URI"),
+            ..source_texture.clone()
+        };
+        let white_fallback = MaterialTextureCacheKey {
+            texture_index: None,
+            fallback_pixel: Some([255, 255, 255, 255]),
+            ..source_texture.clone()
+        };
+        let normal_fallback = MaterialTextureCacheKey {
+            fallback_pixel: Some([128, 128, 255, 255]),
+            ..white_fallback.clone()
+        };
+
+        assert_eq!(source_texture, same_source_texture);
+        assert_ne!(source_texture, srgb_texture);
+        assert_ne!(source_texture, other_asset);
+        assert_ne!(white_fallback, normal_fallback);
+        assert_eq!(
+            [
+                source_texture,
+                same_source_texture,
+                srgb_texture,
+                other_asset
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+            3
+        );
+    }
 
     fn material() -> ImportedMaterial {
         ImportedMaterial {
@@ -876,9 +1257,11 @@ mod tests {
 
     #[test]
     fn scene_uniform_payload_has_expected_std140_layout() {
-        let uniform = GltfMaterialUniform::from(&material());
+        let mut source = material();
+        source.emissive_tex_coord = 1;
+        let uniform = GltfMaterialUniform::from(&source);
         let bytes = uniform.to_std140_bytes();
-        assert_eq!(bytes.len(), 96);
+        assert_eq!(bytes.len(), GLTF_MATERIAL_UNIFORM_SIZE);
         assert_eq!(
             f32::from_ne_bytes(bytes[0..4].try_into().expect("float")),
             0.1
@@ -895,6 +1278,72 @@ mod tests {
             u32::from_ne_bytes(bytes[52..56].try_into().expect("uint")),
             1
         );
+        assert_eq!(
+            u32::from_ne_bytes(bytes[80..84].try_into().expect("emissive UV set")),
+            1,
+            "the final std140 vector contains the emissive texture coordinate set"
+        );
+    }
+
+    #[test]
+    fn material_uniform_buffer_must_cover_all_112_std140_bytes() {
+        assert!(matches!(
+            validate_material_uniform_buffer_size(111),
+            Err(GltfMaterialError::UniformBufferTooSmall)
+        ));
+        assert!(validate_material_uniform_buffer_size(112).is_ok());
+        assert!(validate_material_uniform_buffer_size(128).is_ok());
+    }
+
+    #[test]
+    fn principled_controls_are_encoded_and_range_checked() {
+        let defaults = GltfMaterialUniform::from(&material());
+        assert_eq!(defaults.clearcoat_factor, 0.0);
+        assert_eq!(defaults.clearcoat_roughness_factor, 0.2);
+        assert_eq!(defaults.ior, 1.5);
+
+        let mut uniform = defaults;
+        uniform.clearcoat_factor = 0.75;
+        uniform.clearcoat_roughness_factor = 0.35;
+        uniform.ior = 1.33;
+        validate_material_uniform(uniform).expect("valid Principled controls");
+        let bytes = uniform.to_std140_bytes();
+        assert_eq!(
+            f32::from_ne_bytes(bytes[96..100].try_into().expect("coat")),
+            0.75
+        );
+        assert_eq!(
+            f32::from_ne_bytes(bytes[100..104].try_into().expect("coat roughness")),
+            0.35
+        );
+        assert_eq!(
+            f32::from_ne_bytes(bytes[104..108].try_into().expect("IOR")),
+            1.33
+        );
+
+        uniform.ior = f32::NAN;
+        assert!(matches!(
+            validate_material_uniform(uniform),
+            Err(GltfMaterialError::InvalidMaterialUniformValues)
+        ));
+
+        let mut invalid_base_color = defaults;
+        invalid_base_color.base_color_factor[0] = f32::NAN;
+        assert!(matches!(
+            validate_material_uniform(invalid_base_color),
+            Err(GltfMaterialError::InvalidMaterialUniformValues)
+        ));
+
+        for (coat, coat_roughness, ior) in [(1.01, 0.2, 1.5), (0.5, 0.03, 1.5), (0.5, 0.2, 3.01)] {
+            let mut invalid = defaults;
+            invalid.clearcoat_factor = coat;
+            invalid.clearcoat_roughness_factor = coat_roughness;
+            invalid.ior = ior;
+            assert!(matches!(
+                validate_material_uniform(invalid),
+                Err(GltfMaterialError::InvalidMaterialUniformValues)
+            ));
+        }
     }
 
     #[test]

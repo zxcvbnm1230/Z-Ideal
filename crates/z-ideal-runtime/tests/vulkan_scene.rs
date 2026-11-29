@@ -11,7 +11,7 @@ use z_ideal_renderer::{
     BufferBarrier, BufferConfig, BufferDescriptorWrite, BufferMemoryLocation, CommandPoolConfig,
     DescriptorBinding, DescriptorPoolConfig, DescriptorPoolSize, DescriptorResourceWrite,
     DescriptorSetLayoutConfig, EnvironmentLightingMaps, FenceWaitResult, GraphicsPipelineConfig,
-    ImageConfig, ImageDescriptorWrite, ImageViewConfig, MeshUploadError,
+    ImageConfig, ImageDescriptorWrite, ImageViewConfig, MeshGpu, MeshUploadError,
     RenderPassAttachmentConfig, RenderPassAttachmentReference, RenderPassConfig,
     RenderPassDependency, RenderPassSubpassConfig, SamplerConfig, ShaderCompileConfig, ShaderStage,
     TextureColorSpace, TextureUploadError, VulkanBuffer, VulkanCommandPool, VulkanConfig,
@@ -21,12 +21,13 @@ use z_ideal_renderer::{
     VulkanTexture2D, compile_glsl,
 };
 use z_ideal_runtime::{
-    GltfMaterialTextureBinding, GltfMaterialTextureSet, GltfMaterialTextureSlot, GltfMeshInstance,
-    GltfPbrEnvironmentResources, GltfPbrLocalLight, GltfPbrLocalLightKind, GltfPbrSceneUniform,
-    RenderMeshInstance, RenderSceneSnapshot, VulkanSceneMeshes, VulkanSceneMeshesError,
-    VulkanSceneRenderer, VulkanSceneViewport, VulkanShadowRenderer, compile_gltf_pbr_shaders,
-    compile_shadow_shaders, extract_render_scene, instantiate_default_gltf_scene,
-    write_gltf_material_descriptors, write_gltf_pbr_scene_descriptor,
+    GltfMaterialTextureBinding, GltfMaterialTextureCache, GltfMaterialTextureSlot,
+    GltfMaterialUniform, GltfMeshInstance, GltfPbrEnvironmentResources, GltfPbrLocalLight,
+    GltfPbrLocalLightKind, GltfPbrSceneUniform, RenderMeshInstance, RenderSceneSnapshot,
+    VulkanSceneMeshes, VulkanSceneMeshesError, VulkanSceneRenderer, VulkanSceneViewport,
+    VulkanShadowRenderer, compile_gltf_pbr_shaders, compile_shadow_shaders, extract_render_scene,
+    instantiate_default_gltf_scene, write_gltf_material_descriptors,
+    write_gltf_material_descriptors_with_uniform, write_gltf_pbr_scene_descriptor,
 };
 use z_ideal_scene::World;
 
@@ -660,17 +661,24 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
             VulkanEnvironmentCube::from_cube_mips(&device, lighting_maps.specular_mips())
                 .expect("create GGX-prefiltered specular cube");
 
-        let material_textures = GltfMaterialTextureSet::from_import(&device, &imported, material)
-            .expect("create semantic material textures and neutral fallbacks");
+        let mut material_texture_cache = GltfMaterialTextureCache::default();
+        let material_textures = material_texture_cache
+            .material_set(&device, &source_uri, &imported, material)
+            .expect("create cached semantic material textures and neutral fallbacks");
         let mut untextured_material = material.clone();
         untextured_material.base_color_texture = None;
         untextured_material.metallic_roughness_texture = None;
         untextured_material.normal_texture = None;
         untextured_material.occlusion_texture = None;
         untextured_material.emissive_texture = None;
-        let fallback_textures =
-            GltfMaterialTextureSet::from_import(&device, &imported, &untextured_material)
-                .expect("create all five neutral fallback textures");
+        let fallback_textures = material_texture_cache
+            .material_set(&device, &source_uri, &imported, &untextured_material)
+            .expect("create cached neutral fallback textures");
+        assert_eq!(
+            material_texture_cache.texture_count(),
+            6,
+            "the five shared source slots need two color-space variants and the five fallback slots need four semantic images"
+        );
         let upload_pool = VulkanCommandPool::new(&device, CommandPoolConfig::default())
             .expect("create material texture upload pool");
         let mut upload_buffer = upload_pool
@@ -679,12 +687,9 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
         let mut upload_recording = upload_buffer
             .begin(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
             .expect("begin material texture upload");
-        material_textures
-            .record_upload(&mut upload_recording)
-            .expect("record all five semantic texture uploads");
-        fallback_textures
-            .record_upload(&mut upload_recording)
-            .expect("record all five neutral fallback texture uploads");
+        material_texture_cache
+            .record_uploads(&mut upload_recording)
+            .expect("record each unique cached material texture exactly once");
         irradiance_cube
             .record_upload(&mut upload_recording)
             .expect("record diffuse irradiance cube upload");
@@ -990,7 +995,7 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
         let mut material_buffer = VulkanBuffer::new(
             &device,
             BufferConfig {
-                size: 96,
+                size: 112,
                 usage: vk::BufferUsageFlags::UNIFORM_BUFFER,
                 memory: BufferMemoryLocation::Upload,
             },
@@ -999,7 +1004,7 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
         let mut alternate_material_buffer = VulkanBuffer::new(
             &device,
             BufferConfig {
-                size: 96,
+                size: 112,
                 usage: vk::BufferUsageFlags::UNIFORM_BUFFER,
                 memory: BufferMemoryLocation::Upload,
             },
@@ -1030,13 +1035,18 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
         alternate_material.normal_texture = None;
         alternate_material.occlusion_texture = None;
         alternate_material.emissive_texture = None;
-        let alternate_material_lease = write_gltf_material_descriptors(
+        let mut alternate_uniform = GltfMaterialUniform::from(&alternate_material);
+        alternate_uniform.clearcoat_factor = 0.7;
+        alternate_uniform.clearcoat_roughness_factor = 0.18;
+        alternate_uniform.ior = 1.33;
+        let alternate_material_lease = write_gltf_material_descriptors_with_uniform(
             &mut alternate_material_set,
             &mut alternate_material_buffer,
             &alternate_material,
+            alternate_uniform,
             fallback_views.descriptor_resources(&fallback_textures),
         )
-        .expect("write alternate metallic-roughness material descriptors");
+        .expect("write alternate Principled clearcoat material descriptors");
         let scene_lease = write_gltf_pbr_scene_descriptor(
             &mut scene_set,
             &mut scene_buffer,
@@ -1177,14 +1187,23 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
             vertex_attributes: z_ideal_renderer::MeshGpu::vertex_attributes().to_vec(),
             ..GraphicsPipelineConfig::default()
         };
+        let mut compatible_pipeline_config = render_pass.config().clone();
+        compatible_pipeline_config.attachments[0].load_op = vk::AttachmentLoadOp::LOAD;
+        compatible_pipeline_config.attachments[0].store_op = vk::AttachmentStoreOp::DONT_CARE;
+        compatible_pipeline_config.attachments[0].initial_layout = vk::ImageLayout::GENERAL;
+        compatible_pipeline_config.attachments[0].final_layout = vk::ImageLayout::GENERAL;
+        compatible_pipeline_config.subpasses[0].color_attachments[0].layout =
+            vk::ImageLayout::GENERAL;
+        let pipeline_render_pass = VulkanRenderPass::new(&device, compatible_pipeline_config)
+            .expect("create distinct but compatible PBR pipeline render pass");
         let scene_renderer = VulkanSceneRenderer::new(
             &pipeline_layout,
             &vertex_shader,
             &fragment_shader,
-            &render_pass,
+            &pipeline_render_pass,
             &pipeline_config,
         )
-        .expect("create four-variant runtime PBR scene renderer");
+        .expect("create four-variant runtime PBR scene renderer against compatible pass");
 
         let mut readback = VulkanBuffer::new(
             &device,
@@ -1262,11 +1281,14 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
         recording
             .begin_render_pass(&render_pass, &framebuffer, &clear)
             .expect("begin PBR render pass");
+        let draw_queue = gpu_scene
+            .build_pbr_render_queue(&scene)
+            .expect("build frontend PBR draw queue");
         let mut material_draw_index = 0;
         let draws = scene_renderer
             .record(
                 &gpu_scene,
-                &scene,
+                &draw_queue,
                 &mut recording,
                 scene_lease.as_ref(),
                 VulkanSceneViewport {
@@ -1305,6 +1327,10 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
             )
             .expect("record material-bound runtime PBR scene");
         assert_eq!(draws, 2);
+        assert_eq!(
+            material_draw_index, 2,
+            "material binder runs for each primitive"
+        );
         recording.end_render_pass().expect("end PBR render pass");
         let copy_region = [vk::BufferImageCopy::default()
             .buffer_offset(0)
@@ -1453,6 +1479,46 @@ fn snapshot_mesh_references_resolve_upload_and_record_draws_validation_clean() {
     );
     let device = VulkanDevice::new(Arc::clone(&instance)).expect("create Vulkan device");
 
+    let upload_fixture = triangle_import(PrimitiveTopology::Triangles);
+    let primitive = &upload_fixture.meshes[0].primitives[0];
+    let uploaded = MeshGpu::upload_batch(&device, &[primitive, primitive])
+        .expect("batch upload triangles into device-local buffers");
+    assert_eq!(
+        uploaded.len(),
+        2,
+        "one output mesh is returned per primitive"
+    );
+    assert!(
+        uploaded.iter().all(|mesh| {
+            mesh.vertex_buffer().memory_location() == BufferMemoryLocation::DeviceLocal
+                && mesh.index_buffer().memory_location() == BufferMemoryLocation::DeviceLocal
+        }),
+        "all batched vertex and index buffers must be device-local"
+    );
+    assert!(
+        MeshGpu::upload_batch(&device, &[])
+            .expect("empty upload batch")
+            .is_empty(),
+        "empty batches do not allocate GPU resources"
+    );
+
+    let unsupported_fixture = triangle_import(PrimitiveTopology::Lines);
+    let unsupported = &unsupported_fixture.meshes[0].primitives[0];
+    let batch_error = match MeshGpu::upload_batch(&device, &[primitive, unsupported]) {
+        Ok(_) => panic!("unsupported second primitive must reject the whole batch"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            batch_error,
+            MeshUploadError::BatchPrimitive {
+                primitive_index: 1,
+                ref source
+            } if matches!(**source, MeshUploadError::UnsupportedTopology(PrimitiveTopology::Lines))
+        ),
+        "batch errors identify the failing primitive index: {batch_error}"
+    );
+
     let empty_cache: AssetCache<GltfImport> = AssetCache::new();
     assert!(matches!(
         VulkanSceneMeshes::upload(&device, &empty_cache, &scene_snapshot),
@@ -1527,8 +1593,10 @@ fn snapshot_mesh_references_resolve_upload_and_record_draws_validation_clean() {
         "adapter lost its pinned asset handle"
     );
 
-    drop(gpu_scene);
+    // The scene owns shared device references through its persistent mesh buffers.
+    // Releasing the caller's device handle first must not destroy the device early.
     drop(device);
+    drop(gpu_scene);
 
     let validation_errors: Vec<_> = instance
         .validation_messages()

@@ -9,11 +9,19 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
+mod history;
+
+pub use history::{
+    DEFAULT_SCENE_HISTORY_BYTES, DEFAULT_SCENE_HISTORY_ENTRIES, SceneHistory, SceneHistoryError,
+    SceneSnapshot,
+};
+
 use z_ideal_assets::{ScriptBuildError, ScriptBuildManifest, ScriptBuildPipeline};
 pub use z_ideal_runtime::{
     RuntimeFrameReport, RuntimeSimulation, RuntimeSimulationConfig, RuntimeSimulationError,
 };
 use z_ideal_runtime::{RuntimeScriptPackage, RuntimeScriptPackageError};
+use z_ideal_scene::{SceneError, World, WorldError};
 pub use z_ideal_scripting::{ScriptDiagnostic, ScriptId, ScriptPhase};
 
 static NEXT_SCHEDULER_ID: AtomicU64 = AtomicU64::new(1);
@@ -264,6 +272,8 @@ pub enum EditorPlaySessionError {
     Runtime(#[from] RuntimeSimulationError),
     #[error(transparent)]
     Package(#[from] RuntimeScriptPackageError),
+    #[error(transparent)]
+    SceneDocument(#[from] SceneError),
 }
 
 /// Editor-owned play-mode orchestration for simulation and cooked script rebuilds.
@@ -280,6 +290,57 @@ pub struct EditorPlaySession {
 }
 
 impl EditorPlaySession {
+    /// Creates play mode from a serialized snapshot of the authoring world.
+    ///
+    /// The authoring world is never mutated by the play session. The runtime
+    /// receives an independent World identity and entity handles. Projects with
+    /// custom serializable components should use `new_from_world_with_components`
+    /// to register those component types in the runtime registry before loading.
+    pub fn new_from_world(
+        authoring_world: &World,
+        simulation_config: RuntimeSimulationConfig,
+        source_directory: impl Into<PathBuf>,
+        output_directory: impl Into<PathBuf>,
+        debounce: Duration,
+    ) -> Result<Self, EditorPlaySessionError> {
+        Self::new_from_world_with_components(
+            authoring_world,
+            simulation_config,
+            source_directory,
+            output_directory,
+            debounce,
+            |_| Ok(()),
+        )
+    }
+
+    /// Creates play mode from the authoring world after registering project components.
+    ///
+    /// The registration callback runs against the fresh runtime World, which already
+    /// contains built-in runtime components. It must register every additional component
+    /// type serialized by the authoring world. Scene loading is transactional; an
+    /// unknown component or invalid document returns an error without changing the
+    /// authoring world.
+    pub fn new_from_world_with_components(
+        authoring_world: &World,
+        simulation_config: RuntimeSimulationConfig,
+        source_directory: impl Into<PathBuf>,
+        output_directory: impl Into<PathBuf>,
+        debounce: Duration,
+        register_components: impl FnOnce(&mut World) -> Result<(), WorldError>,
+    ) -> Result<Self, EditorPlaySessionError> {
+        let scene = authoring_world.to_scene_document()?;
+        let mut session = Self::new(
+            simulation_config,
+            source_directory,
+            output_directory,
+            debounce,
+        )?;
+        register_components(session.simulation.world_mut())
+            .map_err(RuntimeSimulationError::Scene)?;
+        session.simulation.world_mut().load_scene_document(&scene)?;
+        Ok(session)
+    }
+
     pub fn new(
         simulation_config: RuntimeSimulationConfig,
         source_directory: impl Into<PathBuf>,
@@ -308,12 +369,7 @@ impl EditorPlaySession {
         &mut self,
         now: Instant,
     ) -> Result<Option<u64>, EditorPlaySessionError> {
-        if let Some((directory, generation)) = self.pending_package.clone() {
-            let package = RuntimeScriptPackage::open(&directory)?;
-            let diagnostics = self.simulation.mount_script_package_with_state(package)?;
-            self.diagnostics.extend(diagnostics);
-            self.pending_package = None;
-            self.mounted_generation = Some(generation);
+        if let Some(generation) = self.retry_pending_package()? {
             return Ok(Some(generation));
         }
 
@@ -333,6 +389,54 @@ impl EditorPlaySession {
             }
         };
         self.diagnostics.extend(diagnostics);
+        self.mounted_generation = Some(generation);
+        Ok(Some(generation))
+    }
+
+    /// Opens and mounts a verified cooked script package from disk.
+    ///
+    /// Package validation completes before the runtime replaces any mounted
+    /// package. Diagnostics produced while starting replacement scripts are
+    /// appended to this session's bounded history.
+    pub fn mount_script_package_from_path(
+        &mut self,
+        directory: impl AsRef<Path>,
+    ) -> Result<(), EditorPlaySessionError> {
+        let package = RuntimeScriptPackage::open(directory)?;
+        let diagnostics = self.simulation.mount_script_package_with_state(package)?;
+        self.diagnostics.extend(diagnostics);
+        Ok(())
+    }
+
+    /// Mounts a worker-published package generation on the simulation owner thread.
+    ///
+    /// The directory and generation are retained for retry if validation or state
+    /// migration fails. The previous package remains authoritative until mounting
+    /// succeeds.
+    pub fn mount_script_package_generation_from_path(
+        &mut self,
+        directory: impl AsRef<Path>,
+        generation: u64,
+    ) -> Result<(), EditorPlaySessionError> {
+        let directory = directory.as_ref().to_path_buf();
+        self.pending_package = Some((directory.clone(), generation));
+        let package = RuntimeScriptPackage::open(&directory)?;
+        let diagnostics = self.simulation.mount_script_package_with_state(package)?;
+        self.diagnostics.extend(diagnostics);
+        self.pending_package = None;
+        self.mounted_generation = Some(generation);
+        Ok(())
+    }
+
+    /// Retries a package generation whose earlier mount failed.
+    pub fn retry_pending_package(&mut self) -> Result<Option<u64>, EditorPlaySessionError> {
+        let Some((directory, generation)) = self.pending_package.clone() else {
+            return Ok(None);
+        };
+        let package = RuntimeScriptPackage::open(&directory)?;
+        let diagnostics = self.simulation.mount_script_package_with_state(package)?;
+        self.diagnostics.extend(diagnostics);
+        self.pending_package = None;
         self.mounted_generation = Some(generation);
         Ok(Some(generation))
     }
@@ -373,6 +477,11 @@ impl EditorPlaySession {
 
     pub fn simulation_mut(&mut self) -> &mut RuntimeSimulation {
         &mut self.simulation
+    }
+
+    /// Clears retained diagnostics and resets the history eviction counter.
+    pub fn clear_diagnostics(&mut self) {
+        self.diagnostics.clear();
     }
 
     #[must_use]
@@ -416,7 +525,7 @@ mod tests {
     };
     use z_ideal_assets::AssetUri;
     use z_ideal_runtime::{ScriptReference, ScriptSet};
-    use z_ideal_scene::World;
+    use z_ideal_scene::{Component, World};
     use z_ideal_scripting::{ScriptConfig, ScriptHost, ScriptInstance};
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -568,6 +677,131 @@ mod tests {
     }
 
     #[test]
+    fn play_session_uses_an_isolated_scene_snapshot_and_leaves_authoring_world_unchanged() {
+        let tree = TestTree::new();
+        let source = tree.0.join("scripts");
+        fs::create_dir_all(&source).expect("create scripts");
+        let mut authoring = World::new();
+        authoring
+            .register_component::<z_ideal_math::Transform>()
+            .expect("register Transform");
+        let entity = authoring.spawn().expect("spawn authoring entity");
+        authoring
+            .insert(
+                entity,
+                z_ideal_math::Transform::new(
+                    z_ideal_math::Vec3::new(1.0, 2.0, 3.0),
+                    z_ideal_math::Quat::IDENTITY,
+                    z_ideal_math::Vec3::ONE,
+                )
+                .expect("valid transform"),
+            )
+            .expect("insert authoring transform");
+        let authoring_before = authoring
+            .to_scene_json()
+            .expect("serialize authoring scene");
+        let authoring_identity = authoring.identity();
+
+        let mut session = EditorPlaySession::new_from_world(
+            &authoring,
+            RuntimeSimulationConfig::default(),
+            &source,
+            tree.0.join("packages"),
+            Duration::ZERO,
+        )
+        .expect("create isolated play session");
+        let play_world = session.simulation().world();
+        assert_ne!(play_world.identity(), authoring_identity);
+        let play_entity = play_world.entities()[0];
+        assert_eq!(
+            play_world
+                .get::<z_ideal_math::Transform>(play_entity)
+                .expect("copied transform")
+                .translation(),
+            z_ideal_math::Vec3::new(1.0, 2.0, 3.0)
+        );
+
+        let replacement = z_ideal_math::Transform::new(
+            z_ideal_math::Vec3::new(9.0, 8.0, 7.0),
+            z_ideal_math::Quat::IDENTITY,
+            z_ideal_math::Vec3::ONE,
+        )
+        .expect("valid replacement");
+        *session
+            .simulation_mut()
+            .world_mut()
+            .get_mut::<z_ideal_math::Transform>(play_entity)
+            .expect("play transform") = replacement;
+        session
+            .simulation_mut()
+            .world_mut()
+            .spawn()
+            .expect("play-only entity");
+        assert!(session.shutdown().is_empty());
+        assert_eq!(
+            authoring
+                .to_scene_json()
+                .expect("authoring remains serializable"),
+            authoring_before
+        );
+        assert_eq!(authoring.entities(), vec![entity]);
+        assert_eq!(
+            authoring
+                .get::<z_ideal_math::Transform>(entity)
+                .expect("authoring transform")
+                .translation(),
+            z_ideal_math::Vec3::new(1.0, 2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn play_session_scene_snapshot_requires_custom_component_registration() {
+        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct CustomValue(u32);
+        impl z_ideal_scene::Component for CustomValue {
+            const ID: &'static str = "test.editor_custom_value";
+        }
+
+        let tree = TestTree::new();
+        let source = tree.0.join("scripts");
+        fs::create_dir_all(&source).expect("create scripts");
+        let mut authoring = World::new();
+        authoring
+            .register_component::<CustomValue>()
+            .expect("register custom component");
+        let entity = authoring.spawn().expect("spawn");
+        authoring
+            .insert(entity, CustomValue(7))
+            .expect("insert custom value");
+        assert!(matches!(
+            EditorPlaySession::new_from_world(
+                &authoring,
+                RuntimeSimulationConfig::default(),
+                &source,
+                tree.0.join("packages"),
+                Duration::ZERO,
+            ),
+            Err(EditorPlaySessionError::SceneDocument(SceneError::UnknownComponent(id)))
+                if id == CustomValue::ID
+        ));
+
+        let session = EditorPlaySession::new_from_world_with_components(
+            &authoring,
+            RuntimeSimulationConfig::default(),
+            &source,
+            tree.0.join("packages-with-custom"),
+            Duration::ZERO,
+            |runtime_world| runtime_world.register_component::<CustomValue>(),
+        )
+        .expect("register custom component before loading snapshot");
+        let play_entity = session.simulation().world().entities()[0];
+        assert_eq!(
+            session.simulation().world().get::<CustomValue>(play_entity),
+            Some(&CustomValue(7))
+        );
+    }
+
+    #[test]
     fn play_session_mounts_verified_generations_advances_scripts_and_keeps_diagnostics() {
         let tree = TestTree::new();
         let source = tree.0.join("scripts");
@@ -628,6 +862,39 @@ mod tests {
         );
         assert_eq!(session.mounted_generation(), Some(2));
         assert_eq!(session.diagnostics().len(), 1);
+        session.clear_diagnostics();
+        assert!(session.diagnostics().is_empty());
+        assert_eq!(session.diagnostics().evicted_count(), 0);
+        assert!(session.shutdown().is_empty());
+    }
+
+    #[test]
+    fn worker_published_package_generation_mounts_and_is_recorded() {
+        let tree = TestTree::new();
+        let source = tree.0.join("scripts");
+        let output = tree.0.join("packages");
+        fs::create_dir_all(&source).expect("create scripts");
+        fs::write(source.join("player.lua"), "return {}").expect("write script");
+        let package_directory = output.join("published-generation");
+        ScriptBuildPipeline::default()
+            .cook(&source, &package_directory)
+            .expect("cook package");
+
+        let mut session = EditorPlaySession::new(
+            RuntimeSimulationConfig::default(),
+            &source,
+            &output,
+            Duration::ZERO,
+        )
+        .expect("create play session");
+        session
+            .mount_script_package_generation_from_path(&package_directory, 17)
+            .expect("mount worker-published package");
+        assert_eq!(session.mounted_generation(), Some(17));
+        assert_eq!(
+            session.retry_pending_package().expect("no pending retry"),
+            None
+        );
         assert!(session.shutdown().is_empty());
     }
 

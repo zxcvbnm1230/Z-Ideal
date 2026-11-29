@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ash::vk;
 use z_ideal_assets::{
     AssetCache, AssetHandle, AssetId, AssetKind, AssetUri, GltfImport, ImportedMaterial,
+    MaterialAlphaMode,
 };
 use z_ideal_renderer::{
     BufferBarrier, CommandBufferRecording, MeshDrawError, MeshGpu, MeshUploadError,
@@ -11,9 +12,72 @@ use z_ideal_renderer::{
 };
 
 use crate::RenderSceneSnapshot;
+use z_ideal_math::{Mat4, Vec3};
 
 type MeshKey = (AssetUri, usize);
 type PrimitiveKey = (AssetUri, usize, usize);
+
+#[derive(Clone)]
+struct PbrDraw {
+    source_uri: AssetUri,
+    mesh_index: usize,
+    primitive_index: usize,
+    model: Mat4,
+    material_key: Option<(AssetUri, usize)>,
+    alpha_blended: bool,
+    double_sided: bool,
+    view_depth: f32,
+}
+
+/// CPU-side PBR draw queue produced by the scene frontend and consumed by the Vulkan backend.
+///
+/// The queue owns compact draw-request data rather than borrowing ECS entities or imported
+/// material objects. It contains no Vulkan handles, so it can cross the frontend/backend
+/// boundary and remain valid independently of the source snapshot's lifetime.
+pub struct PbrSceneRenderQueue {
+    view_projection: Mat4,
+    draws: Vec<PbrDraw>,
+}
+
+impl PbrSceneRenderQueue {
+    /// Returns the number of primitive draw requests in this prepared queue.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.draws.len()
+    }
+
+    /// Returns whether this queue contains no primitive draw requests.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.draws.is_empty()
+    }
+}
+
+fn sort_pbr_draws(draws: &mut [PbrDraw]) -> Result<(), VulkanSceneMeshesError> {
+    if draws
+        .iter()
+        .any(|draw| !draw.model.is_finite() || !draw.view_depth.is_finite())
+    {
+        return Err(VulkanSceneMeshesError::NonFiniteTransparentSort);
+    }
+
+    // Opaque/masked draws are grouped by fixed-function pipeline variant and material
+    // so the backend can avoid redundant pipeline and descriptor binds. Sorting is
+    // stable within a group. Blended draws remain back-to-front and are never reordered
+    // by material because that would violate alpha compositing order.
+    draws.sort_by(
+        |left, right| match (left.alpha_blended, right.alpha_blended) {
+            (false, false) => left
+                .double_sided
+                .cmp(&right.double_sided)
+                .then_with(|| left.material_key.cmp(&right.material_key)),
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (true, true) => left.view_depth.total_cmp(&right.view_depth),
+        },
+    );
+    Ok(())
+}
 
 /// Semantic role of one imported glTF material texture slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,24 +170,27 @@ impl VulkanSceneMeshes {
                 return Err(VulkanSceneMeshesError::EmptyMesh { uri, mesh_index });
             }
 
-            let mut uploaded = Vec::new();
-            uploaded
-                .try_reserve_exact(imported_mesh.primitives.len())
-                .map_err(|error| VulkanSceneMeshesError::HostAllocation(error.to_string()))?;
             for (primitive_index, primitive) in imported_mesh.primitives.iter().enumerate() {
-                let gpu_mesh = MeshGpu::upload(device, primitive).map_err(|source| {
-                    VulkanSceneMeshesError::PrimitiveUpload {
+                if primitive.mode != z_ideal_assets::PrimitiveTopology::Triangles {
+                    return Err(VulkanSceneMeshesError::PrimitiveUpload {
                         uri: uri.clone(),
                         mesh_index,
                         primitive_index,
-                        source,
-                    }
-                })?;
-                uploaded.push((primitive_index, gpu_mesh));
+                        source: MeshUploadError::UnsupportedTopology(primitive.mode),
+                    });
+                }
             }
+            let primitives: Vec<_> = imported_mesh.primitives.iter().collect();
+            let uploaded = MeshGpu::upload_batch(device, &primitives).map_err(|source| {
+                VulkanSceneMeshesError::MeshBatchUpload {
+                    uri: uri.clone(),
+                    mesh_index,
+                    source,
+                }
+            })?;
 
             let primitive_count = uploaded.len();
-            for (primitive_index, gpu_mesh) in uploaded {
+            for (primitive_index, gpu_mesh) in uploaded.into_iter().enumerate() {
                 meshes.insert((uri.clone(), mesh_index, primitive_index), gpu_mesh);
             }
             primitive_counts.insert((uri.clone(), mesh_index), primitive_count);
@@ -137,11 +204,12 @@ impl VulkanSceneMeshes {
         })
     }
 
-    /// Records host-write visibility for all uploaded vertex and index buffers.
+    /// Records transfer-write visibility for all uploaded vertex and index buffers.
     ///
-    /// Call this before beginning the render pass that will consume these meshes.
-    /// Vulkan does not permit this ordinary pipeline barrier inside a render pass.
-    /// It is safe to call once per command buffer before the first use of these resources.
+    /// Batched mesh uploads already record this dependency before their upload
+    /// submission completes. This explicit barrier also orders those writes before
+    /// later graphics draws on the same queue. Call it before the consuming render
+    /// pass; Vulkan does not permit this ordinary pipeline barrier inside a pass.
     pub fn record_upload_barriers<'device, 'recording, 'pool>(
         &'recording self,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
@@ -150,14 +218,14 @@ impl VulkanSceneMeshes {
         for mesh in self.meshes.values() {
             barriers.push(BufferBarrier {
                 buffer: mesh.vertex_buffer(),
-                source_access: vk::AccessFlags::HOST_WRITE,
+                source_access: vk::AccessFlags::TRANSFER_WRITE,
                 destination_access: vk::AccessFlags::VERTEX_ATTRIBUTE_READ,
                 offset: 0,
                 size: vk::WHOLE_SIZE,
             });
             barriers.push(BufferBarrier {
                 buffer: mesh.index_buffer(),
-                source_access: vk::AccessFlags::HOST_WRITE,
+                source_access: vk::AccessFlags::TRANSFER_WRITE,
                 destination_access: vk::AccessFlags::INDEX_READ,
                 offset: 0,
                 size: vk::WHOLE_SIZE,
@@ -165,7 +233,7 @@ impl VulkanSceneMeshes {
         }
         if !barriers.is_empty() {
             recording.pipeline_barrier(
-                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::VERTEX_INPUT,
                 vk::DependencyFlags::empty(),
                 &barriers,
@@ -312,12 +380,36 @@ impl VulkanSceneMeshes {
     ///
     /// The active pipeline must use MeshGpu's five-attribute vertex layout and a
     /// 128-byte vertex push-constant range containing MVP followed by model matrix.
-    /// The caller binds the scene descriptor set before invoking this method and
-    /// binds each material descriptor set in the callback. Transparent instances
-    /// must be ordered back-to-front by the caller; this adapter preserves snapshot order.
+    /// The callback is invoked for every primitive so callers can select per-instance
+    /// material descriptor overrides. Opaque and masked draws are grouped by pipeline sidedness
+    /// and imported material; blended draws remain back-to-front by transformed object
+    /// origin. This is an object-origin approximation; intersecting transparent geometry
+    /// may need application-specific sorting.
     pub fn record_pbr_draws_with_materials<'device, 'recording, 'pool, 'layouts, F>(
         &'recording self,
         snapshot: &RenderSceneSnapshot,
+        recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
+        layout: &'recording VulkanPipelineLayout<'layouts, 'device>,
+        bind_material: F,
+    ) -> Result<usize, VulkanSceneMeshesError>
+    where
+        F: FnMut(
+            Option<&'recording ImportedMaterial>,
+            &mut CommandBufferRecording<'recording, 'pool, 'device>,
+            &'recording VulkanPipelineLayout<'layouts, 'device>,
+        ) -> Result<(), VulkanError>,
+    {
+        let queue = self.build_pbr_render_queue(snapshot)?;
+        self.record_pbr_draw_queue(&queue, recording, layout, bind_material)
+    }
+
+    /// Records a CPU-prepared PBR queue against persistent uploaded mesh resources.
+    ///
+    /// Material references are resolved only at backend recording time. The callback
+    /// runs for every primitive so per-instance material overrides remain possible.
+    pub fn record_pbr_draw_queue<'device, 'recording, 'pool, 'layouts, F>(
+        &'recording self,
+        queue: &PbrSceneRenderQueue,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
         layout: &'recording VulkanPipelineLayout<'layouts, 'device>,
         mut bind_material: F,
@@ -329,11 +421,50 @@ impl VulkanSceneMeshes {
             &'recording VulkanPipelineLayout<'layouts, 'device>,
         ) -> Result<(), VulkanError>,
     {
+        let mut draw_count = 0;
+        for draw in &queue.draws {
+            let key = (
+                draw.source_uri.clone(),
+                draw.mesh_index,
+                draw.primitive_index,
+            );
+            let mesh = self.meshes.get(&key).ok_or_else(|| {
+                VulkanSceneMeshesError::PrimitiveNotUploaded {
+                    uri: key.0.clone(),
+                    mesh_index: key.1,
+                    primitive_index: draw.primitive_index,
+                }
+            })?;
+            let material = self.material_for_primitive(
+                &draw.source_uri,
+                draw.mesh_index,
+                draw.primitive_index,
+            )?;
+            bind_material(material, recording, layout)?;
+            mesh.record_draw_pbr(recording, layout, queue.view_projection, draw.model)?;
+            draw_count += 1;
+        }
+        Ok(draw_count)
+    }
+
+    /// Builds the backend draw queue from an immutable frontend scene snapshot.
+    ///
+    /// Opaque and masked requests are grouped by pipeline sidedness and imported
+    /// material identity; blended requests are kept in far-to-near order. The
+    /// returned queue owns CPU draw data and contains no Vulkan handles or borrows.
+    pub fn build_pbr_render_queue(
+        &self,
+        snapshot: &RenderSceneSnapshot,
+    ) -> Result<PbrSceneRenderQueue, VulkanSceneMeshesError> {
         let view_projection = snapshot.projection * snapshot.view;
         if !view_projection.is_finite() {
             return Err(VulkanSceneMeshesError::NonFiniteViewProjection);
         }
-        let mut draw_count = 0;
+        if !snapshot.view.is_finite() {
+            return Err(VulkanSceneMeshesError::NonFiniteTransparentSort);
+        }
+
+        let mut draws = Vec::new();
         for instance in &snapshot.meshes {
             let mesh_key = (
                 instance.source.source_uri.clone(),
@@ -347,30 +478,44 @@ impl VulkanSceneMeshes {
                         uri: instance.source.source_uri.clone(),
                         mesh_index: instance.source.mesh_index,
                     })?;
+            draws
+                .try_reserve(primitive_count)
+                .map_err(|error| VulkanSceneMeshesError::HostAllocation(error.to_string()))?;
+            let view_position = snapshot
+                .view
+                .transform_point3(instance.model.transform_point3(Vec3::ZERO));
+            if !instance.model.is_finite() || !view_position.is_finite() {
+                return Err(VulkanSceneMeshesError::NonFiniteTransparentSort);
+            }
             for primitive_index in 0..primitive_count {
-                let key = (
-                    instance.source.source_uri.clone(),
-                    instance.source.mesh_index,
-                    primitive_index,
-                );
-                let mesh = self.meshes.get(&key).ok_or_else(|| {
-                    VulkanSceneMeshesError::PrimitiveNotUploaded {
-                        uri: key.0.clone(),
-                        mesh_index: key.1,
-                        primitive_index,
-                    }
-                })?;
                 let material = self.material_for_primitive(
                     &instance.source.source_uri,
                     instance.source.mesh_index,
                     primitive_index,
                 )?;
-                bind_material(material, recording, layout)?;
-                mesh.record_draw_pbr(recording, layout, view_projection, instance.model)?;
-                draw_count += 1;
+                let material_key = self.material_key_for_primitive(
+                    &instance.source.source_uri,
+                    instance.source.mesh_index,
+                    primitive_index,
+                )?;
+                draws.push(PbrDraw {
+                    source_uri: instance.source.source_uri.clone(),
+                    mesh_index: instance.source.mesh_index,
+                    primitive_index,
+                    model: instance.model,
+                    material_key,
+                    alpha_blended: material
+                        .is_some_and(|material| material.alpha_mode == MaterialAlphaMode::Blend),
+                    double_sided: material.is_some_and(|material| material.double_sided),
+                    view_depth: view_position.z,
+                });
             }
         }
-        Ok(draw_count)
+        sort_pbr_draws(&mut draws)?;
+        Ok(PbrSceneRenderQueue {
+            view_projection,
+            draws,
+        })
     }
 
     /// Returns the imported CPU asset pinned for a project-relative source URI.
@@ -421,6 +566,46 @@ impl VulkanSceneMeshes {
                 primitive_index,
                 material_index,
             })
+    }
+
+    fn material_key_for_primitive(
+        &self,
+        uri: &AssetUri,
+        mesh_index: usize,
+        primitive_index: usize,
+    ) -> Result<Option<(AssetUri, usize)>, VulkanSceneMeshesError> {
+        let asset = self
+            .assets
+            .get(uri)
+            .ok_or_else(|| VulkanSceneMeshesError::MissingAsset { uri: uri.clone() })?
+            .get();
+        let mesh = asset
+            .meshes
+            .iter()
+            .find(|mesh| mesh.source_index == mesh_index)
+            .ok_or_else(|| VulkanSceneMeshesError::MissingMesh {
+                uri: uri.clone(),
+                mesh_index,
+            })?;
+        let primitive = mesh.primitives.get(primitive_index).ok_or_else(|| {
+            VulkanSceneMeshesError::MissingPrimitive {
+                uri: uri.clone(),
+                mesh_index,
+                primitive_index,
+            }
+        })?;
+        let Some(material_index) = primitive.material_index else {
+            return Ok(None);
+        };
+        if asset.materials.get(material_index).is_none() {
+            return Err(VulkanSceneMeshesError::MissingMaterial {
+                uri: uri.clone(),
+                mesh_index,
+                primitive_index,
+                material_index,
+            });
+        }
+        Ok(Some((uri.clone(), material_index)))
     }
 
     /// Resolves all populated standard glTF metallic-roughness texture slots for a primitive.
@@ -542,6 +727,14 @@ fn resolve_material_texture_bindings(
 /// Failures while resolving imported mesh data and creating or recording GPU resources.
 #[derive(Debug, thiserror::Error)]
 pub enum VulkanSceneMeshesError {
+    /// Batched device-local upload failed for one imported mesh.
+    #[error("failed to upload mesh {mesh_index} from asset {uri}: {source}")]
+    MeshBatchUpload {
+        uri: AssetUri,
+        mesh_index: usize,
+        #[source]
+        source: MeshUploadError,
+    },
     /// A referenced source asset is not present in the supplied typed cache.
     #[error("mesh asset {uri} is not present in the asset cache")]
     MissingAsset { uri: AssetUri },
@@ -629,6 +822,9 @@ pub enum VulkanSceneMeshesError {
     /// The combined camera view-projection matrix is not finite.
     #[error("scene camera view-projection matrix is not finite")]
     NonFiniteViewProjection,
+    /// Transparent sorting encountered a non-finite camera or mesh transform.
+    #[error("transparent scene sorting requires finite camera and mesh transforms")]
+    NonFiniteTransparentSort,
     /// A draw operation rejected its transform or command recording.
     #[error(transparent)]
     Draw(#[from] MeshDrawError),
@@ -692,6 +888,128 @@ mod tests {
             alpha_cutoff: 0.5,
             double_sided: false,
         }
+    }
+
+    #[test]
+    fn pbr_draw_queue_groups_opaque_materials_and_sorts_blended_back_to_front() {
+        use z_ideal_math::Mat4;
+
+        let uri = AssetUri::new("models/order.gltf").expect("asset URI");
+        let draw = |material_index, alpha_blended, view_depth| PbrDraw {
+            source_uri: uri.clone(),
+            mesh_index: 0,
+            primitive_index: 0,
+            model: Mat4::from_translation(Vec3::new(0.0, 0.0, view_depth)),
+            material_key: Some((uri.clone(), material_index)),
+            alpha_blended,
+            double_sided: false,
+            view_depth,
+        };
+        let mut draws = [
+            draw(2, true, -2.0),
+            draw(1, false, -1.0),
+            draw(2, true, -10.0),
+            draw(0, false, -8.0),
+        ];
+
+        sort_pbr_draws(&mut draws).expect("sort material draw order");
+
+        assert_eq!(draws[0].material_key, Some((uri.clone(), 0)));
+        assert_eq!(draws[1].material_key, Some((uri.clone(), 1)));
+        assert_eq!(draws[2].view_depth, -10.0);
+        assert_eq!(draws[3].view_depth, -2.0);
+    }
+
+    #[test]
+    fn blended_draws_at_equal_depth_preserve_source_order() {
+        use z_ideal_math::Mat4;
+
+        let uri = AssetUri::new("models/transparency.gltf").expect("asset URI");
+        let draw = |primitive_index, material_index| PbrDraw {
+            source_uri: uri.clone(),
+            mesh_index: 0,
+            primitive_index,
+            model: Mat4::IDENTITY,
+            material_key: Some((uri.clone(), material_index)),
+            alpha_blended: true,
+            double_sided: false,
+            view_depth: -4.0,
+        };
+        let mut draws = [draw(2, 2), draw(0, 0), draw(1, 1)];
+
+        sort_pbr_draws(&mut draws).expect("sort equal-depth blended draws");
+
+        assert_eq!(
+            draws
+                .iter()
+                .map(|draw| draw.primitive_index)
+                .collect::<Vec<_>>(),
+            vec![2, 0, 1],
+            "stable ordering avoids introducing arbitrary compositing changes for equal depths"
+        );
+    }
+
+    #[test]
+    fn pbr_draw_queue_groups_pipeline_variants_before_materials() {
+        use z_ideal_math::Mat4;
+
+        let uri = AssetUri::new("models/variants.gltf").expect("asset URI");
+        let draw = |material_index, double_sided| PbrDraw {
+            source_uri: uri.clone(),
+            mesh_index: 0,
+            primitive_index: 0,
+            model: Mat4::IDENTITY,
+            material_key: Some((uri.clone(), material_index)),
+            alpha_blended: false,
+            double_sided,
+            view_depth: 0.0,
+        };
+        let mut draws = [
+            draw(0, true),
+            draw(2, false),
+            draw(1, false),
+            draw(0, false),
+        ];
+
+        sort_pbr_draws(&mut draws).expect("sort pipeline variants");
+
+        assert_eq!(
+            draws
+                .iter()
+                .map(|draw| (
+                    draw.double_sided,
+                    draw.material_key.as_ref().map(|key| key.1)
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (false, Some(0)),
+                (false, Some(1)),
+                (false, Some(2)),
+                (true, Some(0))
+            ]
+        );
+    }
+
+    #[test]
+    fn pbr_draw_order_rejects_non_finite_mesh_transforms() {
+        use z_ideal_math::Mat4;
+
+        let uri = AssetUri::new("models/invalid.gltf").expect("asset URI");
+        let mut draws = [PbrDraw {
+            source_uri: uri.clone(),
+            mesh_index: 0,
+            primitive_index: 0,
+            model: Mat4::from_cols_array(&[f32::NAN; 16]),
+            material_key: Some((uri, 0)),
+            alpha_blended: false,
+            double_sided: false,
+            view_depth: 0.0,
+        }];
+
+        assert!(matches!(
+            sort_pbr_draws(&mut draws),
+            Err(VulkanSceneMeshesError::NonFiniteTransparentSort)
+        ));
     }
 
     #[test]

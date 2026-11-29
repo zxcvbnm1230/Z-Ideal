@@ -1,11 +1,15 @@
 //! Owned Vulkan command pools, command-buffer recording, and queue submissions.
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ash::vk;
 
+use crate::render_pass::RenderPassCompatibility;
 use crate::{
     DescriptorSetLeaseRef, FenceConfig, FenceWaitResult, VulkanBuffer, VulkanComputePipeline,
     VulkanDevice, VulkanError, VulkanFence, VulkanFramebuffer, VulkanGraphicsPipeline, VulkanImage,
@@ -131,10 +135,11 @@ impl Default for CommandPoolConfig {
 
 /// Owns a command pool for one enabled graphics, compute-capable, or transfer-capable queue family.
 pub struct VulkanCommandPool<'device> {
-    device: &'device VulkanDevice,
+    device: Arc<VulkanDevice>,
     handle: vk::CommandPool,
     queue_family: u32,
     queue_flags: vk::QueueFlags,
+    _device_lifetime: std::marker::PhantomData<&'device VulkanDevice>,
 }
 
 impl<'device> VulkanCommandPool<'device> {
@@ -147,6 +152,17 @@ impl<'device> VulkanCommandPool<'device> {
         Self::new_for_queue(device, &queue, config)
     }
 
+    /// Creates a command pool that retains shared logical-device ownership.
+    ///
+    /// The returned pool can be stored alongside other device-owned renderer resources.
+    pub fn new_owned(
+        device: Arc<VulkanDevice>,
+        config: CommandPoolConfig,
+    ) -> Result<VulkanCommandPool<'static>, VulkanError> {
+        let queue = VulkanQueue::graphics(&device);
+        Self::create(Arc::clone(&device), queue.family, queue.flags, config)
+    }
+
     /// Creates a command pool for a queue selected from this device.
     ///
     /// Use a transfer queue for copy-only command buffers when a dedicated family
@@ -156,10 +172,7 @@ impl<'device> VulkanCommandPool<'device> {
         queue: &VulkanQueue<'device>,
         config: CommandPoolConfig,
     ) -> Result<Self, VulkanError> {
-        if !validate_command_pool_flags(config.flags)
-            || !queue.belongs_to(device)
-            || !device.supports_command_queue_family(queue.family)
-        {
+        if !queue.belongs_to(device) || !device.supports_command_queue_family(queue.family) {
             return Err(VulkanError::InvalidCommandPoolConfig);
         }
         // SAFETY: Physical-device metadata belongs to the instance retained by the device.
@@ -179,9 +192,28 @@ impl<'device> VulkanCommandPool<'device> {
         {
             return Err(VulkanError::InvalidCommandPoolConfig);
         }
+        Self::create(
+            device.shared_owner()?,
+            queue.family,
+            family.queue_flags,
+            config,
+        )
+    }
+
+    fn create<'pool>(
+        device: Arc<VulkanDevice>,
+        queue_family: u32,
+        queue_flags: vk::QueueFlags,
+        config: CommandPoolConfig,
+    ) -> Result<VulkanCommandPool<'pool>, VulkanError> {
+        if !validate_command_pool_flags(config.flags)
+            || !device.supports_command_queue_family(queue_family)
+        {
+            return Err(VulkanError::InvalidCommandPoolConfig);
+        }
         let info = vk::CommandPoolCreateInfo::default()
             .flags(config.flags)
-            .queue_family_index(queue.family);
+            .queue_family_index(queue_family);
         // SAFETY: The queue family belongs to the retained physical device and is enabled.
         let handle = unsafe {
             device
@@ -189,11 +221,12 @@ impl<'device> VulkanCommandPool<'device> {
                 .create_command_pool(&info, None)
                 .map_err(|error| api_error("create Vulkan command pool", error))?
         };
-        Ok(Self {
+        Ok(VulkanCommandPool {
             device,
             handle,
-            queue_family: queue.family,
-            queue_flags: family.queue_flags,
+            queue_family,
+            queue_flags,
+            _device_lifetime: std::marker::PhantomData,
         })
     }
 
@@ -214,18 +247,7 @@ impl<'device> VulkanCommandPool<'device> {
             operation: "allocate Vulkan command buffer",
             result: vk::Result::ERROR_UNKNOWN,
         })?;
-        Ok(VulkanCommandBuffer {
-            pool: self,
-            handle,
-            state: CommandBufferState::Initial,
-            current_render_pass: None,
-            current_subpass: 0,
-            graphics_pipeline: None,
-            compute_pipeline_layout: None,
-            viewport_set: false,
-            scissor_set: false,
-            index_buffer_bound: false,
-        })
+        Ok(VulkanCommandBuffer::from_allocated(self, handle))
     }
 
     /// Returns the raw Vulkan command-pool handle.
@@ -265,15 +287,47 @@ pub struct VulkanCommandBuffer<'pool, 'device> {
     handle: vk::CommandBuffer,
     state: CommandBufferState,
     current_render_pass: Option<vk::RenderPass>,
+    current_render_pass_compatibility: Option<RenderPassCompatibility>,
     current_subpass: u32,
     graphics_pipeline: Option<(vk::PipelineLayout, vk::RenderPass, u32)>,
     compute_pipeline_layout: Option<vk::PipelineLayout>,
     viewport_set: bool,
     scissor_set: bool,
     index_buffer_bound: bool,
+    bound_vertex_buffers: BTreeMap<u32, (vk::Buffer, vk::DeviceSize)>,
+    bound_index_buffer: Option<(vk::Buffer, vk::DeviceSize, vk::IndexType)>,
 }
 
 impl<'pool, 'device> VulkanCommandBuffer<'pool, 'device> {
+    fn from_allocated(pool: &'pool VulkanCommandPool<'device>, handle: vk::CommandBuffer) -> Self {
+        Self::from_existing(pool, handle)
+    }
+
+    /// Wraps a command buffer allocated from the supplied pool after its previous submission completed.
+    ///
+    /// The caller must ensure the handle was allocated from this pool and is not pending.
+    pub(crate) fn from_existing(
+        pool: &'pool VulkanCommandPool<'device>,
+        handle: vk::CommandBuffer,
+    ) -> Self {
+        Self {
+            pool,
+            handle,
+            // begin() resets the buffer; callers must ensure it is no longer pending.
+            state: CommandBufferState::Executable,
+            current_render_pass: None,
+            current_render_pass_compatibility: None,
+            current_subpass: 0,
+            graphics_pipeline: None,
+            compute_pipeline_layout: None,
+            viewport_set: false,
+            scissor_set: false,
+            index_buffer_bound: false,
+            bound_vertex_buffers: BTreeMap::new(),
+            bound_index_buffer: None,
+        }
+    }
+
     /// Begins recording and returns a guard that retains every referenced resource and descriptor lease through submission completion.
     pub fn begin<'recording>(
         &'recording mut self,
@@ -321,12 +375,15 @@ impl<'pool, 'device> VulkanCommandBuffer<'pool, 'device> {
 
     fn clear_recording_state(&mut self) {
         self.current_render_pass = None;
+        self.current_render_pass_compatibility = None;
         self.current_subpass = 0;
         self.graphics_pipeline = None;
         self.compute_pipeline_layout = None;
         self.viewport_set = false;
         self.scissor_set = false;
         self.index_buffer_bound = false;
+        self.bound_vertex_buffers.clear();
+        self.bound_index_buffer = None;
     }
 
     fn reset_internal(&mut self) -> Result<(), VulkanError> {
@@ -440,9 +497,12 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_graphics(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device.as_ref())
             || !std::ptr::eq(
-                self.buffer_mut().pool.device,
+                self.buffer_mut().pool.device.as_ref(),
+                render_pass.device.as_ref(),
+            )
+            || !std::ptr::eq(
+                self.buffer_mut().pool.device.as_ref(),
                 framebuffer.render_pass().device.as_ref(),
             )
             || framebuffer.render_pass().handle() != render_pass.handle()
@@ -469,6 +529,8 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
             );
         }
         self.buffer_mut().current_render_pass = Some(render_pass.handle());
+        self.buffer_mut().current_render_pass_compatibility =
+            Some(render_pass.compatibility().clone());
         self.buffer_mut().current_subpass = 0;
         self.buffer_mut().graphics_pipeline = None;
         self.buffer_mut().viewport_set = false;
@@ -488,9 +550,12 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_graphics(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device.as_ref())
             || !std::ptr::eq(
-                self.buffer_mut().pool.device,
+                self.buffer_mut().pool.device.as_ref(),
+                render_pass.device.as_ref(),
+            )
+            || !std::ptr::eq(
+                self.buffer_mut().pool.device.as_ref(),
                 framebuffer.render_pass().device.as_ref(),
             )
             || framebuffer.render_pass().handle() != render_pass.handle()
@@ -529,6 +594,8 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
             );
         }
         self.buffer_mut().current_render_pass = Some(render_pass.handle());
+        self.buffer_mut().current_render_pass_compatibility =
+            Some(render_pass.compatibility().clone());
         self.buffer_mut().current_subpass = 0;
         self.buffer_mut().graphics_pipeline = None;
         self.buffer_mut().viewport_set = false;
@@ -544,8 +611,10 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         render_pass: &'recording VulkanRenderPass,
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
-        if !std::ptr::eq(self.buffer_mut().pool.device, render_pass.device.as_ref())
-            || self.buffer_mut().current_render_pass != Some(render_pass.handle())
+        if !std::ptr::eq(
+            self.buffer_mut().pool.device.as_ref(),
+            render_pass.device.as_ref(),
+        ) || self.buffer_mut().current_render_pass != Some(render_pass.handle())
             || self.buffer_mut().current_subpass + 1 >= render_pass.subpass_count() as u32
         {
             return Err(VulkanError::InvalidCommandBufferState);
@@ -581,6 +650,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
                 .cmd_end_render_pass(self.buffer_mut().handle);
         }
         self.buffer_mut().current_render_pass = None;
+        self.buffer_mut().current_render_pass_compatibility = None;
         self.buffer_mut().current_subpass = 0;
         self.buffer_mut().graphics_pipeline = None;
         self.buffer_mut().viewport_set = false;
@@ -595,11 +665,15 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
         if !queue_supports_graphics(self.buffer_mut().pool.queue_flags)
-            || !std::ptr::eq(self.buffer_mut().pool.device, pipeline.device)
-            || self.buffer_mut().current_render_pass != Some(pipeline.render_pass)
+            || !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), pipeline.device)
             || self.buffer_mut().current_subpass != pipeline.subpass
         {
             return Err(VulkanError::PipelineShaderStageMismatch);
+        }
+        if self.buffer_mut().current_render_pass_compatibility.as_ref()
+            != Some(&pipeline.render_pass_compatibility)
+        {
+            return Err(VulkanError::IncompatibleRenderPass);
         }
         // SAFETY: Pipeline and device are compatible and pipeline is retained by the caller.
         unsafe {
@@ -628,7 +702,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_compute(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(self.buffer_mut().pool.device, pipeline.device)
+            || !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), pipeline.device)
         {
             return Err(VulkanError::PipelineShaderStageMismatch);
         }
@@ -714,26 +788,44 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
             return Err(VulkanError::InvalidCommandBufferState);
         }
         for (buffer, offset) in buffers.iter().zip(offsets) {
-            if !std::ptr::eq(self.buffer_mut().pool.device, buffer.device.as_ref())
-                || !buffer.usage.contains(vk::BufferUsageFlags::VERTEX_BUFFER)
+            if !std::ptr::eq(
+                self.buffer_mut().pool.device.as_ref(),
+                buffer.device.as_ref(),
+            ) || !buffer.usage.contains(vk::BufferUsageFlags::VERTEX_BUFFER)
                 || *offset >= buffer.size()
             {
                 return Err(VulkanError::InvalidCommandBufferState);
             }
         }
         let handles: Vec<_> = buffers.iter().map(|buffer| buffer.handle()).collect();
-        // SAFETY: Buffers are live, device-compatible, and remain borrowed for this call.
-        unsafe {
+        let bindings_match = vertex_buffer_bindings_match(
+            &self.buffer_mut().bound_vertex_buffers,
+            first_binding,
+            &handles,
+            offsets,
+        );
+        if !bindings_match {
+            // SAFETY: Buffers are live, device-compatible, and remain borrowed for this call.
+            unsafe {
+                self.buffer_mut()
+                    .pool
+                    .device
+                    .handle
+                    .cmd_bind_vertex_buffers(
+                        self.buffer_mut().handle,
+                        first_binding,
+                        &handles,
+                        offsets,
+                    );
+            }
+        }
+        for (index, (handle, offset)) in handles.iter().copied().zip(offsets).enumerate() {
+            let binding = first_binding
+                .checked_add(index as u32)
+                .ok_or(VulkanError::InvalidCommandBufferState)?;
             self.buffer_mut()
-                .pool
-                .device
-                .handle
-                .cmd_bind_vertex_buffers(
-                    self.buffer_mut().handle,
-                    first_binding,
-                    &handles,
-                    offsets,
-                );
+                .bound_vertex_buffers
+                .insert(binding, (handle, *offset));
         }
         self.resources
             .extend(buffers.iter().map(|buffer| *buffer as &dyn CommandResource));
@@ -749,7 +841,10 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
         if !queue_supports_graphics(self.buffer_mut().pool.queue_flags)
-            || !std::ptr::eq(self.buffer_mut().pool.device, buffer.device.as_ref())
+            || !std::ptr::eq(
+                self.buffer_mut().pool.device.as_ref(),
+                buffer.device.as_ref(),
+            )
             || !buffer.usage.contains(vk::BufferUsageFlags::INDEX_BUFFER)
             || offset >= buffer.size()
             || !matches!(index_type, vk::IndexType::UINT16 | vk::IndexType::UINT32)
@@ -758,14 +853,18 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         {
             return Err(VulkanError::InvalidCommandBufferState);
         }
-        // SAFETY: The buffer is live, device-compatible, and has index-buffer usage.
-        unsafe {
-            self.buffer_mut().pool.device.handle.cmd_bind_index_buffer(
-                self.buffer_mut().handle,
-                buffer.handle(),
-                offset,
-                index_type,
-            );
+        let requested = (buffer.handle(), offset, index_type);
+        if !index_buffer_binding_matches(self.buffer_mut().bound_index_buffer, requested) {
+            // SAFETY: The buffer is live, device-compatible, and has index-buffer usage.
+            unsafe {
+                self.buffer_mut().pool.device.handle.cmd_bind_index_buffer(
+                    self.buffer_mut().handle,
+                    buffer.handle(),
+                    offset,
+                    index_type,
+                );
+            }
+            self.buffer_mut().bound_index_buffer = Some(requested);
         }
         self.buffer_mut().index_buffer_bound = true;
         self.resources.push(buffer);
@@ -794,7 +893,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
             _ => false,
         };
         if !queue_supports_bind_point
-            || !std::ptr::eq(self.buffer_mut().pool.device, layout.device)
+            || !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), layout.device)
             || leases.is_empty()
             || first_set
                 .checked_add(lease_count)
@@ -824,7 +923,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
                 .set_layouts()
                 .get(set_index)
                 .ok_or(VulkanError::InvalidCommandBufferState)?;
-            if !std::ptr::eq(self.buffer_mut().pool.device, lease.device)
+            if !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), lease.device)
                 || set_layout.handle() != lease.layout_handle
             {
                 return Err(VulkanError::InvalidCommandBufferState);
@@ -923,8 +1022,14 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_transfer(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(source.device.as_ref(), self.buffer_mut().pool.device)
-            || !std::ptr::eq(destination.device.as_ref(), self.buffer_mut().pool.device)
+            || !std::ptr::eq(
+                source.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
+            || !std::ptr::eq(
+                destination.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
             || source.handle() == destination.handle()
             || !source.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC)
             || !destination
@@ -974,8 +1079,14 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_transfer(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(source.device.as_ref(), self.buffer_mut().pool.device)
-            || !std::ptr::eq(destination.device, self.buffer_mut().pool.device)
+            || !std::ptr::eq(
+                source.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
+            || !std::ptr::eq(
+                destination.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
             || !source.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC)
             || !destination
                 .config()
@@ -1022,8 +1133,14 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_transfer(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(source.device, self.buffer_mut().pool.device)
-            || !std::ptr::eq(destination.device.as_ref(), self.buffer_mut().pool.device)
+            || !std::ptr::eq(
+                source.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
+            || !std::ptr::eq(
+                destination.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
             || !source
                 .config()
                 .usage
@@ -1079,8 +1196,14 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         }
         if !queue_supports_transfer(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(source.device, self.buffer_mut().pool.device)
-            || !std::ptr::eq(destination.device, self.buffer_mut().pool.device)
+            || !std::ptr::eq(
+                source.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
+            || !std::ptr::eq(
+                destination.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
             || source.handle() == destination.handle()
             || !source_config
                 .usage
@@ -1134,7 +1257,10 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         let config = image.config();
         if !queue_supports_transfer(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(image.device, self.buffer_mut().pool.device)
+            || !std::ptr::eq(
+                image.device.as_ref(),
+                self.buffer_mut().pool.device.as_ref(),
+            )
             || !config
                 .usage
                 .contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
@@ -1216,7 +1342,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         }
         let mut raw_buffers = Vec::with_capacity(buffers.len());
         for barrier in buffers {
-            validate_buffer_barrier(barrier, self.buffer_mut().pool.device)?;
+            validate_buffer_barrier(barrier, self.buffer_mut().pool.device.as_ref())?;
             raw_buffers.push(
                 vk::BufferMemoryBarrier::default()
                     .src_access_mask(barrier.source_access)
@@ -1234,7 +1360,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         }
         let mut raw_images = Vec::with_capacity(images.len());
         for barrier in images {
-            validate_image_barrier(barrier, self.buffer_mut().pool.device)?;
+            validate_image_barrier(barrier, self.buffer_mut().pool.device.as_ref())?;
             raw_images.push(
                 vk::ImageMemoryBarrier::default()
                     .src_access_mask(barrier.source_access)
@@ -1325,7 +1451,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         images: &[ImageOwnershipTransfer<'recording, 'device>],
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
-        let device = self.buffer_mut().pool.device;
+        let device = self.buffer_mut().pool.device.as_ref();
         let current_family = self.buffer_mut().pool.queue_family;
         if self.buffer_mut().current_render_pass.is_some()
             || (buffers.is_empty() && images.is_empty())
@@ -1391,7 +1517,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
                 base_array_layer: transfer.base_array_layer,
                 layer_count: transfer.layer_count,
             };
-            if !std::ptr::eq(device, transfer.image.device)
+            if !std::ptr::eq(device, transfer.image.device.as_ref())
                 || !queue_family_transfer_matches(
                     current_family,
                     transfer.source_queue_family,
@@ -1485,7 +1611,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         let end = offset
             .checked_add(size)
             .ok_or(VulkanError::InvalidPushConstantWrite)?;
-        if !std::ptr::eq(self.buffer_mut().pool.device, layout.device)
+        if !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), layout.device)
             || expected_layout != Some(layout.handle())
             || !queue_supports_shader_stages(self.buffer_mut().pool.queue_flags, stages)
             || !offset.is_multiple_of(4)
@@ -1710,7 +1836,7 @@ impl<'device> VulkanQueue<'device> {
         wait_stage_masks: &[vk::PipelineStageFlags],
         signal_semaphores: &[&VulkanSemaphore],
     ) -> Result<VulkanSubmission<'recording, 'pool, 'device>, VulkanError> {
-        if !std::ptr::eq(self.device, executable.command_buffer.pool.device)
+        if !std::ptr::eq(self.device, executable.command_buffer.pool.device.as_ref())
             || executable.command_buffer.pool.queue_family != self.family
             || executable.command_buffer.state != CommandBufferState::Executable
             || wait_semaphores.len() != wait_stage_masks.len()
@@ -1760,7 +1886,7 @@ impl<'device> VulkanQueue<'device> {
     ) -> Result<VulkanSubmission<'recording, 'pool, 'device>, VulkanError> {
         if !fence.belongs_to(self.device)
             || fence.is_signaled()?
-            || !std::ptr::eq(self.device, executable.command_buffer.pool.device)
+            || !std::ptr::eq(self.device, executable.command_buffer.pool.device.as_ref())
             || executable.command_buffer.pool.queue_family != self.family
             || executable.command_buffer.state != CommandBufferState::Executable
             || wait_semaphores.len() != wait_stage_masks.len()
@@ -2574,7 +2700,7 @@ fn validate_image_barrier(
     device: &VulkanDevice,
 ) -> Result<(), VulkanError> {
     let config = barrier.image.config();
-    if !std::ptr::eq(device, barrier.image.device)
+    if !std::ptr::eq(device, barrier.image.device.as_ref())
         || !validate_image_barrier_range(
             ImageBarrierSubresourceRange {
                 aspect: barrier.aspect,
@@ -2691,6 +2817,33 @@ fn push_constant_range_covers(
     true
 }
 
+fn vertex_buffer_bindings_match(
+    bound: &BTreeMap<u32, (vk::Buffer, vk::DeviceSize)>,
+    first_binding: u32,
+    handles: &[vk::Buffer],
+    offsets: &[vk::DeviceSize],
+) -> bool {
+    handles.len() == offsets.len()
+        && handles
+            .iter()
+            .zip(offsets)
+            .enumerate()
+            .all(|(index, (handle, offset))| {
+                u32::try_from(index)
+                    .ok()
+                    .and_then(|index| first_binding.checked_add(index))
+                    .and_then(|binding| bound.get(&binding))
+                    .is_some_and(|current| *current == (*handle, *offset))
+            })
+}
+
+fn index_buffer_binding_matches(
+    bound: Option<(vk::Buffer, vk::DeviceSize, vk::IndexType)>,
+    requested: (vk::Buffer, vk::DeviceSize, vk::IndexType),
+) -> bool {
+    bound == Some(requested)
+}
+
 fn swapchain_target_matches(
     target: Option<&(Arc<()>, u64, u32)>,
     identity: &(Arc<()>, u64),
@@ -2705,18 +2858,19 @@ fn swapchain_target_matches(
 mod tests {
     use super::{
         ImageBarrierSubresourceRange, OwnershipTransferPhase, format_bytes_per_texel,
-        format_copy_block_info, push_constant_range_covers, queue_family_transfer_matches,
-        queue_supports_compute, queue_supports_graphics, queue_supports_pipeline_stages,
-        queue_supports_shader_stages, queue_supports_transfer, queue_supports_wait_stages,
-        ranges_overlap, swapchain_target_matches, validate_buffer_barrier_range,
-        validate_buffer_copy_region, validate_buffer_image_copy_region,
-        validate_command_pool_flags, validate_dynamic_offset_requirement,
-        validate_image_barrier_range, validate_image_blit_region, validate_image_copy_region,
-        validate_semaphore_handle_sets,
+        format_copy_block_info, index_buffer_binding_matches, push_constant_range_covers,
+        queue_family_transfer_matches, queue_supports_compute, queue_supports_graphics,
+        queue_supports_pipeline_stages, queue_supports_shader_stages, queue_supports_transfer,
+        queue_supports_wait_stages, ranges_overlap, swapchain_target_matches,
+        validate_buffer_barrier_range, validate_buffer_copy_region,
+        validate_buffer_image_copy_region, validate_command_pool_flags,
+        validate_dynamic_offset_requirement, validate_image_barrier_range,
+        validate_image_blit_region, validate_image_copy_region, validate_semaphore_handle_sets,
+        vertex_buffer_bindings_match,
     };
     use crate::descriptor::DynamicOffsetRequirement;
-    use ash::vk;
-    use std::sync::Arc;
+    use ash::vk::{self, Handle};
+    use std::{collections::BTreeMap, sync::Arc};
 
     #[test]
     fn queue_capabilities_restrict_graphics_compute_and_transfer_commands() {
@@ -3373,5 +3527,39 @@ mod tests {
             0,
             24,
         ));
+    }
+
+    #[test]
+    fn redundant_vertex_and_index_buffer_binds_are_detected() {
+        let vertex_a = vk::Buffer::from_raw(1);
+        let vertex_b = vk::Buffer::from_raw(2);
+        let bound = BTreeMap::from([(3, (vertex_a, 0)), (4, (vertex_b, 16))]);
+        assert!(vertex_buffer_bindings_match(
+            &bound,
+            3,
+            &[vertex_a, vertex_b],
+            &[0, 16],
+        ));
+        assert!(!vertex_buffer_bindings_match(
+            &bound,
+            3,
+            &[vertex_a, vertex_b],
+            &[0, 32],
+        ));
+        assert!(!vertex_buffer_bindings_match(
+            &bound,
+            2,
+            &[vertex_a, vertex_b],
+            &[0, 16],
+        ));
+        assert!(!vertex_buffer_bindings_match(&bound, 3, &[vertex_a], &[],));
+
+        let index = (vertex_a, 4, vk::IndexType::UINT32);
+        assert!(index_buffer_binding_matches(Some(index), index));
+        assert!(!index_buffer_binding_matches(
+            Some(index),
+            (vertex_a, 0, vk::IndexType::UINT32),
+        ));
+        assert!(!index_buffer_binding_matches(None, index));
     }
 }

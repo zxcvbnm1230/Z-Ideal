@@ -329,6 +329,17 @@ impl<'device> VulkanEnvironmentCube<'device> {
         device: &'device VulkanDevice,
         mips: &[EnvironmentCubeMap],
     ) -> Result<Self, EnvironmentCubeError> {
+        Self::from_cube_mips_owned(device, mips)
+    }
+
+    /// Creates a cube image that retains shared ownership of its Vulkan device.
+    ///
+    /// This variant can be stored in a persistent renderer state without borrowing
+    /// the window renderer that supplied the device.
+    pub fn from_cube_mips_owned(
+        device: &VulkanDevice,
+        mips: &[EnvironmentCubeMap],
+    ) -> Result<VulkanEnvironmentCube<'static>, EnvironmentCubeError> {
         let Some(base) = mips.first() else {
             return Err(EnvironmentCubeError::InvalidConvolutionOptions);
         };
@@ -390,7 +401,7 @@ impl<'device> VulkanEnvironmentCube<'device> {
         if base_size > limits.max_image_dimension_cube {
             return Err(EnvironmentCubeError::InvalidSourceOrFaceSize);
         }
-        let image = VulkanImage::new(
+        let image = VulkanImage::new_owned(
             device,
             ImageConfig {
                 image_type: vk::ImageType::TYPE_2D,
@@ -426,7 +437,7 @@ impl<'device> VulkanEnvironmentCube<'device> {
                 }
             }
         }
-        let mut staging = VulkanBuffer::new(
+        let mut staging = VulkanBuffer::new_owned(
             device,
             BufferConfig {
                 size: total_bytes,
@@ -435,7 +446,7 @@ impl<'device> VulkanEnvironmentCube<'device> {
             },
         )?;
         staging.write(0, &bytes)?;
-        let sampler = VulkanSampler::new(
+        let sampler = VulkanSampler::new_owned(
             device,
             SamplerConfig {
                 mag_filter: vk::Filter::LINEAR,
@@ -449,12 +460,13 @@ impl<'device> VulkanEnvironmentCube<'device> {
                 ..SamplerConfig::default()
             },
         )?;
-        Ok(Self {
+        let cube: VulkanEnvironmentCube<'static> = VulkanEnvironmentCube {
             image,
             staging,
             sampler,
             upload_state: Cell::new(UploadState::Pending),
-        })
+        };
+        Ok(cube)
     }
 
     /// Returns the cube-compatible Vulkan image.

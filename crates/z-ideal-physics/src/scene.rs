@@ -1266,6 +1266,15 @@ mod public_api_error_tests {
     }
 
     #[test]
+    fn scene_ray_cast_propagates_invalid_query_errors() {
+        let scene = scene();
+        assert!(matches!(
+            scene.cast_ray(PhysicsRayCast::new(Vec3::ZERO, Vec3::ZERO)),
+            Err(PhysicsSceneError::Physics(PhysicsError::InvalidRayCast))
+        ));
+    }
+
+    #[test]
     fn scene_event_translation_reports_unmapped_physics_bodies() {
         let mut scene = scene();
         scene

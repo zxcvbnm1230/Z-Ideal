@@ -14,7 +14,10 @@ be written back into simulation state.
 
 Pausing clears pending accumulated time, and frame durations supplied while
 paused are ignored and reported as dropped_time. Resuming starts with an empty
-accumulator. Callers execute each returned simulation step sequentially.
+accumulator. `validate_advance` checks elapsed-time overflow without mutating
+state, allowing runtime coordinators to reject invalid frame deltas before
+running lifecycle callbacks or synchronizing other subsystems. Callers execute
+each returned simulation step sequentially.
 
 ## Box3D world adapter
 
@@ -116,3 +119,10 @@ handle; overlap results are sorted by stable body handle. PhysicsScene provides
 matching methods that translate results to ECS Entity handles. Query dimensions
 are expressed directly in engine world units; scene collider scaling does not
 change caller-supplied query dimensions.
+
+
+Ray queries use a world-space displacement rather than a normalized direction.
+The origin and displacement must be finite, the displacement must be non-zero,
+and its squared length must remain finite. Invalid ray inputs return
+`PhysicsError::InvalidRayCast`; shape-query input errors return
+`PhysicsError::InvalidQuery`.

@@ -1,0 +1,171 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Triangle { vec4 a; vec4 b; vec4 c; };
+struct Ray { vec4 origin_min; vec4 direction_max; };
+struct Hit { vec4 result; uvec4 metadata; };
+struct Material { vec4 base_metallic; vec4 emissive_roughness; };
+struct BvhNode { vec4 bounds_min; vec4 bounds_max; uvec4 metadata; };
+struct DirectionalLight { vec4 direction; vec4 radiance; };
+
+layout(set = 0, binding = 0, std430) readonly buffer Triangles { Triangle triangles[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Rays { Ray rays[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Hits { Hit hits[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Materials { Material materials[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Nodes { BvhNode nodes[]; };
+layout(set = 0, binding = 5, std430) readonly buffer PrimitiveIndices { uint primitive_indices[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Lights { DirectionalLight lights[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer Radiance { vec4 radiance[]; };
+
+layout(push_constant) uniform Parameters {
+    uint ray_count;
+    uint triangle_count;
+    uint node_count;
+    uint primitive_count;
+    uint light_count;
+    uint padding0;
+    uint padding1;
+    uint padding2;
+    vec4 ambient_radiance;
+    vec4 reserved;
+} parameters;
+
+const float PI = 3.14159265358979323846;
+
+vec3 fresnel_schlick(float cosine, vec3 f0) {
+    return f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
+}
+
+float distribution_ggx(float n_dot_h, float alpha) {
+    float alpha2 = alpha * alpha;
+    float denominator = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;
+    return alpha2 / max(PI * denominator * denominator, 1.0e-7);
+}
+
+float geometry_schlick_ggx(float n_dot_v, float k) {
+    return n_dot_v / max(n_dot_v * (1.0 - k) + k, 1.0e-7);
+}
+
+
+bool intersect_bounds(vec3 origin, vec3 direction, float minimum, float maximum, BvhNode node) {
+    float near_distance = minimum;
+    float far_distance = maximum;
+    for (int axis = 0; axis < 3; ++axis) {
+        float o = origin[axis];
+        float d = direction[axis];
+        if (abs(d) <= 1.17549435e-38) {
+            if (o < node.bounds_min[axis] || o > node.bounds_max[axis]) return false;
+        } else {
+            float a = (node.bounds_min[axis] - o) / d;
+            float b = (node.bounds_max[axis] - o) / d;
+            near_distance = max(near_distance, min(a, b));
+            far_distance = min(far_distance, max(a, b));
+            if (far_distance < near_distance) return false;
+        }
+    }
+    return far_distance >= near_distance;
+}
+
+bool intersect_shadow_triangle(vec3 origin, vec3 direction, Triangle triangle, float minimum) {
+    vec3 edge1 = triangle.b.xyz - triangle.a.xyz;
+    vec3 edge2 = triangle.c.xyz - triangle.a.xyz;
+    vec3 p = cross(direction, edge2);
+    float determinant = dot(edge1, p);
+    if (abs(determinant) <= 1.0e-8) return false;
+    float inverse_determinant = 1.0 / determinant;
+    vec3 offset = origin - triangle.a.xyz;
+    float u = dot(offset, p) * inverse_determinant;
+    if (u < 0.0 || u > 1.0) return false;
+    vec3 q = cross(offset, edge1);
+    float v = dot(direction, q) * inverse_determinant;
+    if (v < 0.0 || u + v > 1.0) return false;
+    float distance = dot(edge2, q) * inverse_determinant;
+    return distance >= minimum && distance < 3.4028230e38;
+}
+
+bool is_shadowed(vec3 position, vec3 normal, vec3 light_direction, float edge_scale) {
+    float coordinate_scale = max(max(max(abs(position.x), abs(position.y)), abs(position.z)), 1.0);
+    float epsilon = max(max(coordinate_scale * 1.0e-5, edge_scale * 1.0e-5), 1.0e-6);
+    vec3 origin = position + normal * epsilon;
+    uint stack[64];
+    uint stack_size = 1u;
+    stack[0] = 0u;
+    while (stack_size > 0u) {
+        uint node_index = stack[--stack_size];
+        if (node_index >= parameters.node_count) continue;
+        BvhNode node = nodes[node_index];
+        if (!intersect_bounds(origin, light_direction, epsilon, 3.4028230e38, node)) continue;
+        if (node.metadata.w > 0u) {
+            for (uint i = 0u; i < node.metadata.w; ++i) {
+                uint primitive = primitive_indices[node.metadata.z + i];
+                if (primitive >= parameters.triangle_count || primitive >= parameters.primitive_count) continue;
+                if (intersect_shadow_triangle(origin, light_direction, triangles[primitive], epsilon)) return true;
+            }
+        } else if (stack_size + 2u <= 64u) {
+            stack[stack_size++] = node.metadata.y;
+            stack[stack_size++] = node.metadata.x;
+        }
+    }
+    return false;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= parameters.ray_count) return;
+
+    Hit hit = hits[index];
+    if (hit.metadata.y == 0u || hit.metadata.x >= parameters.triangle_count) {
+        radiance[index] = vec4(0.0);
+        return;
+    }
+
+    Triangle triangle = triangles[hit.metadata.x];
+    Material material = materials[hit.metadata.x];
+    vec3 a = triangle.a.xyz;
+    vec3 b = triangle.b.xyz;
+    vec3 c = triangle.c.xyz;
+    vec3 cross_value = cross(b - a, c - a);
+    float normal_length_squared = dot(cross_value, cross_value);
+    if (!(normal_length_squared > 1.0e-20)) {
+        radiance[index] = vec4(0.0);
+        return;
+    }
+    vec3 normal = cross_value * inversesqrt(normal_length_squared);
+    vec3 view = -normalize(rays[index].direction_max.xyz);
+    vec3 base = max(material.base_metallic.rgb, vec3(0.0));
+    float metallic = clamp(material.base_metallic.w, 0.0, 1.0);
+    float roughness = clamp(material.emissive_roughness.w, 0.0, 1.0);
+    vec3 emission = max(material.emissive_roughness.rgb, vec3(0.0));
+    vec3 ambient = max(parameters.ambient_radiance.rgb, vec3(0.0));
+
+    float n_dot_v = max(dot(normal, view), 0.0);
+    vec3 result = emission + base * ambient * ((1.0 - metallic) / PI);
+    float edge_scale = max(max(length(b - a), length(c - a)), length(c - b));
+    vec3 position = rays[index].origin_min.xyz + rays[index].direction_max.xyz * hit.result.x;
+
+    for (uint light_index = 0u; light_index < parameters.light_count; ++light_index) {
+        vec3 light_direction = normalize(lights[light_index].direction.xyz);
+        vec3 direct_radiance = max(lights[light_index].radiance.rgb, vec3(0.0));
+        float n_dot_l = max(dot(normal, light_direction), 0.0);
+        if (n_dot_v <= 0.0 || n_dot_l <= 0.0) continue;
+
+        vec3 half_vector = normalize(view + light_direction);
+        float n_dot_h = max(dot(normal, half_vector), 0.0);
+        float v_dot_h = max(dot(view, half_vector), 0.0);
+        float alpha = pow(max(roughness, 0.045), 2.0);
+        float distribution = distribution_ggx(n_dot_h, alpha);
+        float k = pow(alpha + 1.0, 2.0) / 8.0;
+        float geometry_v = geometry_schlick_ggx(n_dot_v, k);
+        float geometry_l = geometry_schlick_ggx(n_dot_l, k);
+        vec3 f0 = mix(vec3(0.04), base, metallic);
+        vec3 fresnel = fresnel_schlick(v_dot_h, f0);
+        vec3 specular = fresnel * (distribution * geometry_v * geometry_l
+            / max(4.0 * n_dot_v * n_dot_l, 1.0e-6));
+        vec3 diffuse = (vec3(1.0) - fresnel) * base * ((1.0 - metallic) / PI);
+        if (!is_shadowed(position, normal, light_direction, edge_scale)) {
+            result += (diffuse + specular) * direct_radiance * n_dot_l;
+        }
+    }
+    radiance[index] = vec4(result, 1.0);
+}

@@ -309,21 +309,23 @@ impl World {
     }
 
     fn spawn_with_scene_id(&mut self, scene_id: SceneEntityId) -> Result<Entity, WorldError> {
-        if let Some(index) = self.free_slots.pop() {
+        let entity = if let Some(index) = self.free_slots.pop() {
             let slot = &mut self.slots[index as usize];
             slot.alive = true;
             slot.scene_id = scene_id;
-            return Ok(Entity::new(index, slot.generation));
-        }
-
-        let index =
-            u32::try_from(self.slots.len()).map_err(|_| WorldError::EntityCapacityExceeded)?;
-        self.slots.push(EntitySlot {
-            generation: 1,
-            alive: true,
-            scene_id,
-        });
-        Ok(Entity::new(index, 1))
+            Entity::new(index, slot.generation)
+        } else {
+            let index =
+                u32::try_from(self.slots.len()).map_err(|_| WorldError::EntityCapacityExceeded)?;
+            self.slots.push(EntitySlot {
+                generation: 1,
+                alive: true,
+                scene_id,
+            });
+            Entity::new(index, 1)
+        };
+        self.hierarchy.add_root(entity);
+        Ok(entity)
     }
 
     /// Returns the persistent scene ID for a live entity.
@@ -485,7 +487,13 @@ impl World {
             .flatten()
     }
 
-    /// Returns direct children in deterministic entity order.
+    /// Returns root entities in their editable scene order.
+    #[must_use]
+    pub fn root_entities(&self) -> Vec<Entity> {
+        self.hierarchy.roots()
+    }
+
+    /// Returns direct children in their editable sibling order.
     #[must_use]
     pub fn children_of(&self, entity: Entity) -> Vec<Entity> {
         if self.is_alive(entity) {
@@ -493,6 +501,28 @@ impl World {
         } else {
             Vec::new()
         }
+    }
+
+    /// Returns all siblings, including the requested entity, in display order.
+    #[must_use]
+    pub fn siblings_of(&self, entity: Entity) -> Vec<Entity> {
+        if self.is_alive(entity) {
+            self.hierarchy.siblings_of(entity)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Moves a live entity to a zero-based position among its current siblings.
+    ///
+    /// The parent relationship is unchanged. Index zero is the first displayed
+    /// sibling; the final valid index is siblings_of(entity).len() - 1.
+    pub fn set_sibling_index(&mut self, entity: Entity, index: usize) -> Result<(), WorldError> {
+        if !self.is_alive(entity) {
+            return Err(WorldError::StaleEntity(entity));
+        }
+        self.hierarchy.set_sibling_index(entity, index)?;
+        Ok(())
     }
 
     /// Computes the world matrix by composing ancestor transforms root-to-leaf.
@@ -524,12 +554,10 @@ impl World {
 
     /// Serializes the world to a validated, deterministic scene document.
     pub fn to_scene_document(&self) -> Result<SceneDocument, SceneError> {
-        let mut entities = self.entities();
-        entities.sort_by_key(|entity| {
-            self.scene_entity_id(*entity)
-                .map(SceneEntityId::get)
-                .unwrap_or_default()
-        });
+        // Preorder serialization preserves root and sibling order when a document
+        // is loaded again: entities are spawned in this order and parent edges are
+        // applied in the same order.
+        let entities = self.hierarchy.ordered_entities();
 
         let mut records = Vec::with_capacity(entities.len());
         let mut record_indices = HashMap::with_capacity(entities.len());
@@ -624,6 +652,7 @@ impl World {
                 staging
                     .free_slots
                     .retain(|index| *index != existing.index());
+                staging.hierarchy.add_root(existing);
                 existing
             } else {
                 staging.spawn_with_scene_id(record.id)?

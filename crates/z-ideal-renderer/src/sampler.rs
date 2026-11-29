@@ -1,5 +1,6 @@
 //! Explicitly owned Vulkan sampler resources.
 use ash::vk;
+use std::{marker::PhantomData, sync::Arc};
 
 use crate::{VulkanDevice, VulkanError, api_error};
 
@@ -51,12 +52,13 @@ impl Default for SamplerConfig {
     }
 }
 
-/// Owns a Vulkan sampler and borrows the logical device that created it.
+/// Owns a Vulkan sampler and shared ownership of the logical device that created it.
 ///
 /// The sampler does not own an image or image view. Descriptor bindings and
 /// resource synchronization remain the caller's responsibility.
 pub struct VulkanSampler<'device> {
-    pub(super) device: &'device VulkanDevice,
+    pub(super) device: Arc<VulkanDevice>,
+    _device_lifetime: PhantomData<&'device VulkanDevice>,
     handle: vk::Sampler,
     config: SamplerConfig,
 }
@@ -64,6 +66,22 @@ pub struct VulkanSampler<'device> {
 impl<'device> VulkanSampler<'device> {
     /// Creates a sampler after validating device-dependent limits and features.
     pub fn new(device: &'device VulkanDevice, config: SamplerConfig) -> Result<Self, VulkanError> {
+        Self::create::<'device>(device.shared_owner()?, config)
+    }
+
+    /// Creates a sampler that retains shared ownership of its logical device.
+    pub fn new_owned(
+        device: &VulkanDevice,
+        config: SamplerConfig,
+    ) -> Result<VulkanSampler<'static>, VulkanError> {
+        Self::create::<'static>(device.shared_owner()?, config)
+    }
+
+    fn create<'target>(
+        device_owner: Arc<VulkanDevice>,
+        config: SamplerConfig,
+    ) -> Result<VulkanSampler<'target>, VulkanError> {
+        let device = device_owner.as_ref();
         validate_sampler_config(
             config,
             device.sampler_anisotropy_enabled,
@@ -96,8 +114,9 @@ impl<'device> VulkanSampler<'device> {
                 .map_err(|error| api_error("create Vulkan sampler", error))?
         };
 
-        Ok(Self {
-            device,
+        Ok(VulkanSampler {
+            device: device_owner,
+            _device_lifetime: PhantomData,
             handle,
             config,
         })

@@ -259,3 +259,15 @@ ScriptHost::reload_many_with_state prepares every replacement VM and migration
 before swapping any attachment. A batch migration failure leaves all original
 instances attached (in Shutdown state) so the complete batch can be retried;
 replacement start failures are reported as diagnostics after the batch swap.
+
+
+## Scene API edge-case contract
+
+The scene API treats pending entities as callback-local handles: component and
+transform reads return `nil` until the callback commits their spawn commands.
+`entities.set_parent(child, nil)` detaches a child. Existing-entity reads reject
+stale handles immediately; queued writes/removals are validated when the
+callback command buffer is applied and can therefore report a command-application
+error after earlier FIFO commands have succeeded. Prefab tickets resolve only
+after the callback commits; unknown prefab names/source entity IDs and attempts
+to destroy a pending ticket are explicit script errors.

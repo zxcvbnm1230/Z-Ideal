@@ -10,6 +10,7 @@ use ash::{Entry, vk};
 use thiserror::Error;
 use winit::window::Window;
 
+mod acceleration;
 mod buffer;
 mod command;
 mod descriptor;
@@ -31,6 +32,7 @@ mod sync;
 mod texture;
 mod window_renderer;
 
+pub use acceleration::{BvhError, BvhNode, CpuBvh, Ray, RayHit, Triangle};
 pub use buffer::{BufferConfig, BufferMemoryLocation, VulkanBuffer};
 pub use command::{
     BufferBarrier, BufferOwnershipTransfer, CommandBufferRecording, CommandPoolConfig,
@@ -68,7 +70,7 @@ pub use surface::VulkanSurface;
 pub use swapchain::{AcquireResult, PresentResult, SwapchainConfig, VulkanSwapchain};
 pub use sync::{FenceConfig, FenceWaitResult, VulkanFence, VulkanSemaphore};
 pub use texture::{TextureColorSpace, TextureUploadError, VulkanTexture2D};
-pub use window_renderer::{VulkanWindowRenderer, WindowFrameResult};
+pub use window_renderer::{VulkanWindowRenderer, WindowFrameRecorder, WindowFrameResult};
 
 /// Stable package identifier.
 pub const CRATE_NAME: &str = "z-ideal-renderer";
@@ -335,6 +337,9 @@ pub enum VulkanError {
     /// A shader stage is incompatible with the requested pipeline type.
     #[error("Vulkan shader stage is incompatible with the requested pipeline")]
     PipelineShaderStageMismatch,
+    /// A graphics pipeline was bound inside a render pass with an incompatible attachment/subpass contract.
+    #[error("Vulkan graphics pipeline is incompatible with the active render pass")]
+    IncompatibleRenderPass,
     /// Reflected shader descriptors or push constants are not covered by the pipeline layout.
     #[error("Vulkan pipeline layout does not match the compiled shader interface")]
     ShaderInterfaceMismatch,

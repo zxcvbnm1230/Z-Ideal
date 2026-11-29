@@ -138,8 +138,22 @@ impl FixedStepAccumulator {
         self.accumulated = Duration::ZERO;
     }
 
+    /// Checks whether a frame duration can be accumulated without changing state.
+    ///
+    /// Runtime coordinators can call this before running lifecycle callbacks or
+    /// mutating other subsystems, ensuring an overflowing frame delta is rejected
+    /// before those side effects occur. While paused, elapsed time is ignored and
+    /// therefore cannot overflow the accumulator.
+    pub fn validate_advance(&self, frame_delta: Duration) -> Result<(), FixedStepError> {
+        if !self.paused && self.accumulated.checked_add(frame_delta).is_none() {
+            return Err(FixedStepError::ElapsedTimeOverflow);
+        }
+        Ok(())
+    }
+
     /// Adds one frame duration and returns the bounded simulation work plan.
     pub fn advance(&mut self, frame_delta: Duration) -> Result<FixedStepPlan, FixedStepError> {
+        self.validate_advance(frame_delta)?;
         if self.paused {
             return Ok(FixedStepPlan {
                 steps: 0,
@@ -299,6 +313,26 @@ mod tests {
         accumulator.set_paused(true);
         accumulator.reset();
         assert!(accumulator.is_paused());
+    }
+
+    #[test]
+    fn validate_advance_detects_overflow_without_mutating_accumulator() {
+        let mut accumulator = FixedStepAccumulator::new(config(10, 4));
+        accumulator
+            .advance(Duration::from_millis(5))
+            .expect("initial remainder");
+        assert_eq!(
+            accumulator.validate_advance(Duration::MAX),
+            Err(FixedStepError::ElapsedTimeOverflow)
+        );
+        assert_eq!(accumulator.accumulated_time(), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn validate_advance_ignores_overflow_while_paused() {
+        let mut accumulator = FixedStepAccumulator::new(config(10, 4));
+        accumulator.set_paused(true);
+        assert_eq!(accumulator.validate_advance(Duration::MAX), Ok(()));
     }
 
     #[test]

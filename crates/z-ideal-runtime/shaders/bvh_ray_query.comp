@@ -1,0 +1,36 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+struct BvhNode { vec4 bounds_min; vec4 bounds_max; uvec4 metadata; };
+struct TriangleData { vec4 a; vec4 b; vec4 c; };
+struct RayData { vec4 origin_min; vec4 direction_max; };
+struct HitData { vec4 result; uvec4 metadata; };
+layout(set=0,binding=0,std430) readonly buffer Nodes { BvhNode values[]; } nodes;
+layout(set=0,binding=1,std430) readonly buffer Triangles { TriangleData values[]; } triangles;
+layout(set=0,binding=2,std430) readonly buffer PrimitiveIndices { uint values[]; } primitive_indices;
+layout(set=0,binding=3,std430) readonly buffer Rays { RayData values[]; } rays;
+layout(set=0,binding=4,std430) writeonly buffer Hits { HitData values[]; } hits;
+layout(push_constant) uniform QueryCounts { uint node_count; uint triangle_count; uint ray_count; uint reserved; } query;
+bool intersect_bounds(RayData ray, BvhNode node, float limit) {
+ float near_d=ray.origin_min.w, far_d=min(ray.direction_max.w,limit);
+ for(int axis=0;axis<3;++axis){float o=ray.origin_min[axis],d=ray.direction_max[axis];
+  if(abs(d)<=1.17549435e-38){if(o<node.bounds_min[axis]||o>node.bounds_max[axis])return false;}
+  else{float a=(node.bounds_min[axis]-o)/d,b=(node.bounds_max[axis]-o)/d;near_d=max(near_d,min(a,b));far_d=min(far_d,max(a,b));if(far_d<near_d)return false;}}
+ return far_d>=near_d;
+}
+bool intersect_triangle(RayData ray,TriangleData tri,float limit,out vec3 hit){
+ vec3 e1=tri.b.xyz-tri.a.xyz,e2=tri.c.xyz-tri.a.xyz,p=cross(ray.direction_max.xyz,e2);float det=dot(e1,p);
+ if(abs(det)<=1e-8)return false;float inv=1.0/det;vec3 t=ray.origin_min.xyz-tri.a.xyz;float u=dot(t,p)*inv;if(u<0.0||u>1.0)return false;
+ vec3 q=cross(t,e1);float v=dot(ray.direction_max.xyz,q)*inv;if(v<0.0||u+v>1.0)return false;float d=dot(e2,q)*inv;
+ if(d<ray.origin_min.w||d>limit)return false;hit=vec3(d,u,v);return true;
+}
+void main(){uint ri=gl_GlobalInvocationID.x;if(ri>=query.ray_count)return;RayData ray=rays.values[ri];
+ HitData result;result.result=vec4(ray.direction_max.w,0,0,0);result.metadata=uvec4(0);
+ if(query.node_count==0u||query.triangle_count==0u){hits.values[ri]=result;return;}
+ // CpuBvh uses balanced median splits, so a u32-sized input has depth below 32.
+ uint stack[64];uint size=1u;stack[0]=0u;float nearest=ray.direction_max.w;
+ while(size>0u){uint ni=stack[--size];if(ni>=query.node_count)continue;BvhNode node=nodes.values[ni];if(!intersect_bounds(ray,node,nearest))continue;
+  if(node.metadata.w>0u){for(uint i=0u;i<node.metadata.w;++i){uint pi=primitive_indices.values[node.metadata.z+i];if(pi>=query.triangle_count)continue;vec3 candidate;
+   if(intersect_triangle(ray,triangles.values[pi],nearest,candidate)){nearest=candidate.x;result.result=vec4(candidate,0);result.metadata=uvec4(pi,1u,0,0);}}}
+  else if(size+2u<=64u){stack[size++]=node.metadata.y;stack[size++]=node.metadata.x;}}
+ hits.values[ri]=result;
+}

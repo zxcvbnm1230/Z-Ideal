@@ -61,7 +61,7 @@ pub enum TextureUploadError {
 }
 
 /// Interpretation of normalized 8-bit image channels during sampling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TextureColorSpace {
     /// Numeric channels are sampled without transfer-function conversion.
     Linear,
@@ -103,6 +103,16 @@ impl<'device> VulkanTexture2D<'device> {
         texture_index: usize,
         color_space: TextureColorSpace,
     ) -> Result<Self, TextureUploadError> {
+        Self::from_import_owned(device, import, texture_index, color_space)
+    }
+
+    /// Creates an imported texture that retains shared ownership of its Vulkan device.
+    pub fn from_import_owned(
+        device: &VulkanDevice,
+        import: &GltfImport,
+        texture_index: usize,
+        color_space: TextureColorSpace,
+    ) -> Result<VulkanTexture2D<'static>, TextureUploadError> {
         let texture = import
             .textures
             .get(texture_index)
@@ -111,7 +121,7 @@ impl<'device> VulkanTexture2D<'device> {
             .images
             .get(texture.source_image)
             .ok_or(TextureUploadError::MissingImage(texture.source_image))?;
-        Self::new(device, image, texture, color_space)
+        Self::new_owned(device, image, texture, color_space)
     }
 
     /// Creates a linearly sampled equirectangular HDR environment texture.
@@ -141,6 +151,27 @@ impl<'device> VulkanTexture2D<'device> {
         )
     }
 
+    /// Creates an HDR environment texture that retains shared device ownership.
+    pub fn from_hdr_environment_owned(
+        device: &VulkanDevice,
+        environment: &HdrEnvironmentMap,
+    ) -> Result<VulkanTexture2D<'static>, TextureUploadError> {
+        let imported_image = hdr_environment_imported_image(environment)?;
+        let imported_texture = ImportedTexture {
+            source_image: 0,
+            mag_filter: Some(TextureMagFilter::Linear),
+            min_filter: Some(TextureMinFilter::LinearMipmapLinear),
+            wrap_s: TextureWrapMode::Repeat,
+            wrap_t: TextureWrapMode::ClampToEdge,
+        };
+        Self::new_owned(
+            device,
+            &imported_image,
+            &imported_texture,
+            TextureColorSpace::Linear,
+        )
+    }
+
     /// Creates a Vulkan texture from decoded image pixels and imported sampler state.
     pub fn new(
         device: &'device VulkanDevice,
@@ -148,6 +179,16 @@ impl<'device> VulkanTexture2D<'device> {
         imported_texture: &ImportedTexture,
         color_space: TextureColorSpace,
     ) -> Result<Self, TextureUploadError> {
+        Self::new_owned(device, imported_image, imported_texture, color_space)
+    }
+
+    /// Creates a texture that retains shared ownership of its logical device.
+    pub fn new_owned(
+        device: &VulkanDevice,
+        imported_image: &ImportedImage,
+        imported_texture: &ImportedTexture,
+        color_space: TextureColorSpace,
+    ) -> Result<VulkanTexture2D<'static>, TextureUploadError> {
         let format = image_vk_format(imported_image.format, color_space)?;
         let expected_bytes =
             expected_pixel_bytes(imported_image).ok_or(TextureUploadError::InvalidImageData)?;
@@ -206,7 +247,7 @@ impl<'device> VulkanTexture2D<'device> {
             });
         }
 
-        let image = VulkanImage::new(
+        let image = VulkanImage::new_owned(
             device,
             ImageConfig {
                 image_type: vk::ImageType::TYPE_2D,
@@ -226,7 +267,7 @@ impl<'device> VulkanTexture2D<'device> {
                 flags: vk::ImageCreateFlags::empty(),
             },
         )?;
-        let staging = VulkanBuffer::new(
+        let staging = VulkanBuffer::new_owned(
             device,
             BufferConfig {
                 size: u64::try_from(imported_image.pixels.len())
@@ -237,9 +278,9 @@ impl<'device> VulkanTexture2D<'device> {
         )?;
         let mut staging = staging;
         staging.write(0, &imported_image.pixels)?;
-        let sampler = VulkanSampler::new(device, sampler_config)?;
+        let sampler = VulkanSampler::new_owned(device, sampler_config)?;
 
-        Ok(Self {
+        Ok(VulkanTexture2D::<'static> {
             image,
             staging,
             sampler,
@@ -273,10 +314,13 @@ impl<'device> VulkanTexture2D<'device> {
     /// HOST, TRANSFER, and FRAGMENT_SHADER pipeline stages. On error, the command
     /// buffer may contain a partial upload sequence; discard that command buffer
     /// and this upload object rather than retrying either one.
-    pub fn record_upload<'recording>(
+    pub fn record_upload<'recording, 'recording_device>(
         &'recording self,
-        recording: &mut CommandBufferRecording<'recording, '_, 'device>,
-    ) -> Result<(), TextureUploadError> {
+        recording: &mut CommandBufferRecording<'recording, '_, 'recording_device>,
+    ) -> Result<(), TextureUploadError>
+    where
+        'device: 'recording_device,
+    {
         match self.upload_state.get() {
             UploadState::Pending => {}
             UploadState::Recorded => return Err(TextureUploadError::AlreadyRecorded),
@@ -292,10 +336,13 @@ impl<'device> VulkanTexture2D<'device> {
         result
     }
 
-    fn record_upload_commands<'recording>(
+    fn record_upload_commands<'recording, 'recording_device>(
         &'recording self,
-        recording: &mut CommandBufferRecording<'recording, '_, 'device>,
-    ) -> Result<(), TextureUploadError> {
+        recording: &mut CommandBufferRecording<'recording, '_, 'recording_device>,
+    ) -> Result<(), TextureUploadError>
+    where
+        'device: 'recording_device,
+    {
         recording.pipeline_barrier(
             vk::PipelineStageFlags::HOST,
             vk::PipelineStageFlags::TRANSFER,

@@ -13,10 +13,71 @@ loads them, and RuntimeSimulation mounts packages and synchronizes serializable
 ScriptSet components into ordered, entity-bound script attachments. The editor
 has a bounded diagnostics history model and a polling-based, debounced script
 package rebuild scheduler with immutable verified generations; the CLI exposes
-watch-scripts. The editor play-mode session now composes RuntimeSimulation, verified package
-rebuild/mounting and bounded diagnostics history. A graphical diagnostics
-window and packaged scene rendering and graphical editor integration remain outstanding, as do
-hard deadlines for native host calls.
+watch-scripts. The editor play-mode session composes RuntimeSimulation, verified
+package rebuild/mounting and bounded diagnostics history. It can now load a
+versioned snapshot of an authoring World into a distinct runtime World identity;
+play-mode mutations do not modify the authoring world. Custom serializable
+components are supported through an explicit runtime registration callback.
+The editor executable now opens a native egui window with Play/Stop controls,
+a scene hierarchy listing, trusted Lua source attachment, cooked script-package
+mounting, and a bounded script diagnostics panel. Play creates an isolated scene
+snapshot; Stop shuts down the play session and preserves diagnostics without
+mutating the authoring world.
+The editor now loads versioned `.zscene` documents transactionally into a
+staging authoring World, with bounded file reads, built-in component registration,
+and project-root path validation. Scene documents can be saved and saved-as
+through bounded JSON serialization and a same-directory temporary file followed
+by rename; project-root containment, `.zscene` extension, and symlink destination
+checks are enforced. Its Assets panel scans `assets/` for glTF/GLB and `.zscene`
+files, does not follow symbolic links, and bounds traversal depth and entry count.
+glTF imports use the existing validated importer, instantiate the selected default
+scene into the authoring World, and retain imported CPU assets in an editor-owned
+URI-keyed cache. The hierarchy supports selecting, creating, deleting, and reparenting
+entities in edit mode. It displays parent/child nesting, supports detaching an
+entity to the root, and excludes self/descendant parent candidates so the GUI
+cannot request a cycle. The inspector edits validated Transform translation and
+scale values, Perspective Camera projection parameters, and supports creating,
+removing, and editing RigidBody and primitive Collider components. Camera edits
+are reconstructed through the validated camera constructor and submitted through
+World validation; invalid values are rejected without replacing the previous component.
+Root and child siblings can be reordered with earlier/later controls. The scene
+hierarchy stores sibling order and scene serialization preserves it; deleting a
+parent promotes its children to roots without changing their relative order.
+The inspector edits Transform, Perspective Camera, RigidBody, and Collider components; bounded scene-snapshot undo/redo now covers these edits plus entity creation/deletion, reparenting, and sibling reordering. Broader component editing and asset reimport/change tracking remain outstanding.
+The runtime crate's Vulkan scene path records real glTF PBR scene draws into the
+acquired Vulkan swapchain framebuffer in integration tests, and the packaged
+runtime now uses that path for indexed scene rendering. It uploads persistent
+scene meshes and cached material textures, initializes device-owned diffuse and
+specular IBL cubes plus neutral shadow/AO targets once, and renders with four
+opaque/masked/blended sidedness pipeline variants. The current adapter still
+creates image views, descriptor sets, shader modules, pipeline layout and PBR
+pipelines in a per-frame scope; persistent owned pipeline/layout/descriptor
+resources and resize-aware reuse remain outstanding. Runtime scene asset loading
+is bounded to 256 unique glTF documents and 512 MiB of aggregate imported
+vertex/index/image payload, with stricter per-document external-resource and
+decoded-image budgets; this accounting excludes allocator and metadata overhead.
+VulkanWindowRenderer owns persistent depth and command-pool resources, VulkanSceneFrame prepares an owned CPU draw queue, and
+VulkanSceneRenderer binds the four opaque/masked and blended sidedness pipeline
+variants before indexed mesh draws. Material texture resources can be retained in
+an asset-scoped cache, and compatible render-pass pipelines are accepted by the
+command recorder. The editor's central panel still does not present those Vulkan
+pixels: its eframe glow backend has no supported Vulkan image-sharing path, so a
+safe offscreen Vulkan-to-egui presentation bridge remains outstanding. The
+window renderer currently waits for each submission before returning; multiple
+frames in flight, persistent framebuffer/image-view caching, and GPU-driven
+instance/visibility processing are not implemented. Runtime scene mesh upload now
+uses one packed staging allocation and one graphics submission per imported mesh
+to populate device-local vertex/index buffers, with fence-retained staging lifetime
+and explicit transfer-to-vertex-input synchronization.
+Asset reimport/change tracking also remain outstanding.
+The editor now runs debounced script package discovery and cooking on a dedicated
+worker while package verification/migration remains on the simulation owner
+thread. If `assets/scripts` is absent when Play starts, the GUI polls for its
+creation every 500 ms and starts the worker without requiring a Play restart.
+The method-by-method physics/Lua public API test-coverage exit gate is met; its
+mapping is maintained in `phase-5-api-coverage.md`. Hard deadlines for native host
+calls and process isolation remain outstanding, so only trusted developer
+scripts are supported.
 The per-callback host API quota is 4,096 operations. Component snapshots are
 limited to 65,536 entities, 1 MiB per serialized component and 8 MiB aggregate
 serialized component data. Those byte limits do not exactly bound Rust heap
@@ -31,13 +92,16 @@ other Rust-side host allocations.
 - Deferred entity and prefab commands with generation-safe script handles.
 
 **Exit gate:** every public physics and Lua API path is covered by automated
-tests. This gate is not yet met; the current audit has added regression coverage
-for malformed Lua Transform values, unknown component IDs, hierarchy-cycle
-rejection, explicit errors when scene query/event results reference physics
-bodies that have no scene-entity mapping, and independent invalid-field checks
-for world, rigid-body and collider descriptors. The remaining public API surface
-still requires a method-by-method coverage review before this gate can be marked
-met.
+tests. A method-by-method inventory is now recorded in
+[`phase-5-api-coverage.md`](phase-5-api-coverage.md), mapping the public physics
+world/scene/fixed-step methods, ScriptInstance and ScriptHost methods, and every
+callback-scoped Lua entry point to focused tests. The inventory includes positive
+and invalid-input paths for handles, descriptors, scene synchronization, queries,
+events, lifecycle, component registration/access, prefabs, reload/migration,
+limits, and callback-scoped API expiry. The current scripting crate has 87 passing
+tests; the audit does not claim hard native-call deadlines or process isolation,
+which remain separate requirements. The public API coverage gate is considered
+met subject to the targeted and workspace validation commands recorded below.
 
 ## Implemented foundation
 
@@ -207,21 +271,39 @@ Weld joints are implemented with world-unique generation-safe handles and automa
   attachment are exposed by RuntimeSimulation.
 - The packaged runtime application owns RuntimeSimulation for its process
   lifetime and advances it from PlatformEventLoop redraw events. It loads a
-  versioned scene document with --scene and mounts a verified cooked script
-  package with --scripts before entering the event loop. The loop uses a
-  monotonic frame delta, a bounded 16 ms redraw cadence and waits while the
-  window is minimized.
-- The runtime now creates a persistent Vulkan window renderer. Shared Arc-backed
-  device/surface/swapchain/scheduler/render-pass ownership removes the earlier
-  self-referential lifetime obstacle without unsafe code. The initial renderer
-  records a clear-only swapchain render pass, submits it with per-frame
-  synchronization, waits for completion, and presents. Resize, zero extent,
-  out-of-date and suboptimal paths are handled. MeshGpu/VulkanSceneMeshes now
-  retain shared ownership of the logical device through their GPU buffers, so
-  uploaded scene geometry can be held as persistent runtime state without a
-  self-referential device borrow. The packaged runtime still does not populate
-  an imported-asset cache, create the PBR target/descriptors, or connect ECS
-  scene extraction to swapchain draw submission.
+  versioned scene document with --scene using a 64 MiB bounded UTF-8 read and
+  mounts a verified cooked script package with --scripts before entering the
+  event loop. The loop uses a monotonic frame delta, a bounded 16 ms redraw
+  cadence and waits while the window is minimized.
+- The runtime now creates a persistent Vulkan window renderer with a color+depth
+  swapchain pass. `WindowFrameRecorder` and `render_frame_with` connect caller-owned
+  resource barriers and draw recording to the acquired window framebuffer, while
+  the renderer owns acquisition, submission, fence completion and presentation.
+  A D32_SFLOAT depth attachment is allocated for each submitted frame. Shared
+  Arc-backed device ownership and a compatible scene render pass allow pipeline
+  resources to be prepared without self-referential structs or borrowing the
+  mutable window renderer. `VulkanSceneFrame::new` extracts an explicitly selected
+  ECS camera and prepares an owned CPU-only `PbrSceneRenderQueue`; `render_vulkan_scene_frame`
+  records that queue with persistent `VulkanSceneMeshes`, the four-variant glTF PBR
+  pipeline, and caller-bound scene/material descriptors into the actual swapchain frame.
+  The packaged runtime now submits indexed glTF PBR draws into the acquired
+  swapchain framebuffer; the editor still does not present Vulkan scene pixels.
+  The packaged app resolves scene-referenced glTF URIs beneath the project root,
+  rejects symlink escapes, imports unique assets into AssetCache<GltfImport>,
+  selects the first perspective camera, and uploads persistent VulkanSceneMeshes.
+  It also owns an asset-scoped GltfMaterialTextureCache and uploads unique semantic
+  textures outside the render pass. Device-owned diffuse/specular IBL cubes and
+  neutral shadow/AO images and samplers are initialized once. The current frame
+  adapter still creates image views, descriptor sets, shader modules, pipeline
+  layout and four PBR pipelines per frame to respect the renderer's borrowed-resource
+  lifetimes; reusable owned pipeline/layout/descriptor resources and resize-aware
+  target reuse remain outstanding.
+  PBR queue preparation groups opaque/masked draws by pipeline sidedness and
+  imported material identity, keeps per-primitive descriptor binding available for
+  per-instance descriptor overrides, and sorts blended draws back-to-front by camera-space object
+  origin. Pipeline/viewport/scissor changes are emitted only when the pipeline variant
+  changes. This remains a CPU draw-queue path; GPU-driven static geometry, visibility
+  culling, and instance-buffer compaction are not implemented.
 
 ### Script asset discovery and cooking
 
@@ -267,17 +349,25 @@ ICDs, an active Wayland desktop session and the Khronos validation layer.
 were explicitly run with validation enabled on the NVIDIA GeForce 940MX:
 offscreen rendering/readback, HDR environment upload, four runtime scene/PBR
 pipeline tests, SSAO compute/readback, and Wayland swapchain/depth presentation
-all passed. The Wayland swapchain test submitted and presented a frame without
-validation errors. The dedicated GitHub Actions workflow now uses a headless
+all passed. The Wayland swapchain test exercised both the low-level depth framebuffer and
+`VulkanWindowRenderer` depth-backed presentation path without validation errors. The dedicated GitHub Actions workflow now uses a headless
 Weston Wayland compositor rather than Xvfb/X11. Windows and macOS quality
 checks are run through GitHub Actions; those runners are not reproduced on
 this Linux host. This local report does not establish physical-GPU coverage on
 other vendors or platforms.
 
-The current repository also has no GUI framework dependency. The editor
-executable remains a CLI tool; adding a graphical editor requires selecting
-and integrating an actual GUI architecture rather than treating the existing
-play-session model as a graphical interface.
+The editor executable now uses egui/eframe with a native winit window and
+OpenGL UI backend. Linux builds enable Wayland without requiring X11. This UI
+backend is separate from the engine's Vulkan renderer; no Vulkan scene viewport
+is integrated into the editor window yet.
+
+On 2026-11-28, the local workspace validation gate passed:
+`cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets --all-features -- -D warnings`,
+and `cargo test --workspace --all-features` (495 passed, 8 ignored).
+The explicit `cargo test --workspace --all-features -- --ignored` run also
+passed all eight Vulkan integration tests with validation enabled. These are
+local Linux/NVIDIA results, not Windows/macOS or other-vendor GPU validation.
 
 ## Backend evaluation
 
@@ -293,16 +383,30 @@ supported desktop targets.
 
 - Add joints, mesh/compound colliders and height fields only when their public
   scene/physics contracts are specified.
-- Connect runtime scene rendering to Vulkan: populate/import the runtime asset
-  cache, create the PBR render target and descriptor resources, connect camera
-  and ECS mesh/material extraction to draw-list generation, and submit those
-  draws from the packaged runtime. Persistent mesh GPU residency is now
-  supported by device-owning buffers and VulkanSceneMeshes, but is not yet
-  integrated into the runtime application's frame loop. Add scene/play controls
-  and a graphical diagnostics window to the editor;
-  EditorPlaySession currently supplies the simulation/package/diagnostics
-  orchestration API, while the editor executable still exposes a standalone
-  watch-scripts CLI rather than a GUI.
+- Complete packaged-runtime rendering architecture: the packaged runtime now
+  calls render_vulkan_scene_frame and submits indexed glTF PBR draws into the
+  acquired swapchain framebuffer. Scene-referenced glTF import/cache population,
+  project-root/symlink validation, camera selection, persistent GPU mesh upload,
+  asset-scoped semantic material texture caching, neutral studio diffuse/specular
+  IBL, and persistent neutral shadow/AO images and samplers are integrated. The
+  four PBR variants cover opaque/masked and blended sidedness; material/scene
+  descriptor sets, image views, shader modules, pipeline layout and pipelines are
+  still created in a per-frame scope. Persistent owned descriptor/pipeline resources,
+  swapchain-compatibility-aware pipeline reuse, and resize-aware target reuse remain
+  outstanding. The editor's Vulkan-to-egui viewport presentation also remains
+  outstanding.
+  EditorPlaySession
+  supplies the simulation/package/diagnostics orchestration
+  API and can create an isolated runtime scene snapshot from the authoring World.
+  The graphical shell now provides Play/Stop controls, diagnostics presentation,
+  hierarchy parent/child display, reparenting, root/child sibling reordering,
+  Transform editing, and validated RigidBody/Collider component editing. Scene
+  save and save-as are available. Bounded snapshot undo/redo covers the currently
+  supported inspector and hierarchy operations; broader component editing and
+  Vulkan viewport rendering remain outstanding.
+  The GUI now cooks changed Lua packages on a
+  background worker and marshals generation paths to the play-mode owner thread
+  for verification and state-preserving mount.
 - Add hard deadlines for native host calls and process isolation before
   supporting untrusted scripts. The scripting README now defines the current
   trust policy: only developer-controlled trusted project scripts may execute

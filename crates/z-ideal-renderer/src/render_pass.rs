@@ -78,6 +78,65 @@ pub struct RenderPassConfig {
     pub dependencies: Vec<RenderPassDependency>,
 }
 
+/// Vulkan render-pass compatibility excludes load/store operations, initial/final layouts,
+/// dependency stage/access masks, and preserve attachments. It includes attachment
+/// formats/sample counts, dependency flags, and the attachment indices used by each subpass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RenderPassCompatibility {
+    attachments: Vec<(vk::Format, vk::SampleCountFlags)>,
+    subpasses: Vec<SubpassCompatibility>,
+    dependency_flags: Vec<vk::DependencyFlags>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubpassCompatibility {
+    inputs: Vec<u32>,
+    colors: Vec<u32>,
+    resolves: Vec<u32>,
+    depth_stencil: Option<u32>,
+}
+
+impl RenderPassCompatibility {
+    fn from_config(config: &RenderPassConfig) -> Self {
+        Self {
+            attachments: config
+                .attachments
+                .iter()
+                .map(|attachment| (attachment.format, attachment.samples))
+                .collect(),
+            subpasses: config
+                .subpasses
+                .iter()
+                .map(|subpass| SubpassCompatibility {
+                    inputs: subpass
+                        .input_attachments
+                        .iter()
+                        .map(|reference| reference.attachment)
+                        .collect(),
+                    colors: subpass
+                        .color_attachments
+                        .iter()
+                        .map(|reference| reference.attachment)
+                        .collect(),
+                    resolves: subpass
+                        .resolve_attachments
+                        .iter()
+                        .map(|reference| reference.attachment)
+                        .collect(),
+                    depth_stencil: subpass
+                        .depth_stencil_attachment
+                        .map(|reference| reference.attachment),
+                })
+                .collect(),
+            dependency_flags: config
+                .dependencies
+                .iter()
+                .map(|dependency| dependency.flags)
+                .collect(),
+        }
+    }
+}
+
 /// Owns a Vulkan render pass and the attachment metadata needed by framebuffers/pipelines.
 pub struct VulkanRenderPass {
     pub(super) device: std::sync::Arc<VulkanDevice>,
@@ -87,12 +146,14 @@ pub struct VulkanRenderPass {
     subpass_color_counts: Vec<u32>,
     subpass_sample_counts: Vec<vk::SampleCountFlags>,
     subpass_has_depth: Vec<bool>,
+    compatibility: RenderPassCompatibility,
 }
 
 impl VulkanRenderPass {
     /// Creates a render pass after validating all attachment and subpass references.
     pub fn new(device: &VulkanDevice, config: RenderPassConfig) -> Result<Self, VulkanError> {
         let metadata = validate_render_pass_config(&config)?;
+        let compatibility = RenderPassCompatibility::from_config(&config);
         let attachments: Vec<_> = config
             .attachments
             .iter()
@@ -186,7 +247,13 @@ impl VulkanRenderPass {
             subpass_color_counts: metadata.subpass_color_counts,
             subpass_sample_counts: metadata.subpass_sample_counts,
             subpass_has_depth: metadata.subpass_has_depth,
+            compatibility,
         })
+    }
+
+    /// Returns the render-pass compatibility key used when validating graphics pipelines.
+    pub(super) fn compatibility(&self) -> &RenderPassCompatibility {
+        &self.compatibility
     }
 
     /// Returns the raw Vulkan render-pass handle.
@@ -362,7 +429,7 @@ fn validate_framebuffer_attachment(
         .attachment_usage
         .get(index)
         .ok_or(VulkanError::InvalidFramebufferConfig)?;
-    if !std::ptr::eq(render_pass.device.as_ref(), view.image().device) {
+    if !std::ptr::eq(render_pass.device.as_ref(), view.image().device.as_ref()) {
         return Err(VulkanError::FramebufferDeviceMismatch);
     }
     let image = view.image().config();
@@ -796,8 +863,9 @@ fn to_vk_refs(references: &[RenderPassAttachmentReference]) -> Vec<vk::Attachmen
 #[cfg(test)]
 mod tests {
     use super::{
-        RenderPassAttachmentConfig, RenderPassAttachmentReference, RenderPassConfig,
-        RenderPassDependency, RenderPassSubpassConfig, validate_render_pass_config,
+        RenderPassAttachmentConfig, RenderPassAttachmentReference, RenderPassCompatibility,
+        RenderPassConfig, RenderPassDependency, RenderPassSubpassConfig,
+        validate_render_pass_config,
     };
     use ash::vk;
 
@@ -892,6 +960,84 @@ mod tests {
             dependencies: vec![],
         };
         assert!(validate_render_pass_config(&resolve_mismatch).is_err());
+    }
+
+    #[test]
+    fn render_pass_compatibility_ignores_load_store_layout_and_dependency_details() {
+        let mut base = color_attachment();
+        let mut unused = color_attachment();
+        unused.format = vk::Format::R8G8B8A8_UNORM;
+        let config = RenderPassConfig {
+            attachments: vec![base, unused],
+            subpasses: vec![RenderPassSubpassConfig {
+                color_attachments: vec![color_ref()],
+                preserve_attachments: vec![1],
+                ..RenderPassSubpassConfig::default()
+            }],
+            dependencies: vec![RenderPassDependency {
+                source_subpass: vk::SUBPASS_EXTERNAL,
+                destination_subpass: 0,
+                source_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                destination_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                source_access_mask: vk::AccessFlags::empty(),
+                destination_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                flags: vk::DependencyFlags::empty(),
+            }],
+        };
+        let mut compatible = config.clone();
+        for attachment in &mut compatible.attachments {
+            attachment.load_op = vk::AttachmentLoadOp::LOAD;
+            attachment.store_op = vk::AttachmentStoreOp::DONT_CARE;
+            attachment.stencil_load_op = vk::AttachmentLoadOp::LOAD;
+            attachment.stencil_store_op = vk::AttachmentStoreOp::STORE;
+            attachment.initial_layout = vk::ImageLayout::GENERAL;
+            attachment.final_layout = vk::ImageLayout::GENERAL;
+        }
+        compatible.subpasses[0].color_attachments[0].layout = vk::ImageLayout::GENERAL;
+        compatible.subpasses[0].preserve_attachments.clear();
+        compatible.dependencies[0].source_stage_mask = vk::PipelineStageFlags::TOP_OF_PIPE;
+        compatible.dependencies[0].destination_stage_mask = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
+        compatible.dependencies[0].source_access_mask = vk::AccessFlags::MEMORY_READ;
+        compatible.dependencies[0].destination_access_mask = vk::AccessFlags::MEMORY_WRITE;
+        assert_eq!(
+            RenderPassCompatibility::from_config(&config),
+            RenderPassCompatibility::from_config(&compatible)
+        );
+
+        base.format = vk::Format::R8G8B8A8_SRGB;
+        let mut incompatible_format = config.clone();
+        incompatible_format.attachments[0] = base;
+        assert_ne!(
+            RenderPassCompatibility::from_config(&config),
+            RenderPassCompatibility::from_config(&incompatible_format)
+        );
+
+        let mut incompatible_samples = config.clone();
+        incompatible_samples.attachments[0].samples = vk::SampleCountFlags::TYPE_4;
+        assert_ne!(
+            RenderPassCompatibility::from_config(&config),
+            RenderPassCompatibility::from_config(&incompatible_samples)
+        );
+
+        let mut incompatible_dependency_count = config.clone();
+        incompatible_dependency_count.dependencies.clear();
+        assert_ne!(
+            RenderPassCompatibility::from_config(&config),
+            RenderPassCompatibility::from_config(&incompatible_dependency_count)
+        );
+        let mut incompatible_dependency_flags = config.clone();
+        incompatible_dependency_flags.dependencies[0].flags = vk::DependencyFlags::BY_REGION;
+        assert_ne!(
+            RenderPassCompatibility::from_config(&config),
+            RenderPassCompatibility::from_config(&incompatible_dependency_flags)
+        );
+
+        let mut incompatible_subpass = config.clone();
+        incompatible_subpass.subpasses[0].color_attachments[0].attachment = 1;
+        assert_ne!(
+            RenderPassCompatibility::from_config(&config),
+            RenderPassCompatibility::from_config(&incompatible_subpass)
+        );
     }
 
     #[test]

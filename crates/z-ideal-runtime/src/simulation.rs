@@ -429,6 +429,9 @@ impl RuntimeSimulation {
         &mut self,
         frame_delta: Duration,
     ) -> Result<RuntimeFrameReport, RuntimeSimulationError> {
+        // Validate elapsed-time arithmetic before script attachment/lifecycle
+        // callbacks or physics synchronization can produce frame side effects.
+        self.fixed_steps.validate_advance(frame_delta)?;
         self.synchronize_script_attachments()?;
         let mut diagnostics = Vec::new();
         append_script_diagnostics(&mut diagnostics, self.scripts.start_all(&mut self.world));
@@ -788,6 +791,67 @@ mod tests {
         assert_eq!(
             simulation.world().get::<Counter>(entity),
             Some(&Counter { value: 5 })
+        );
+    }
+
+    #[test]
+    fn overflowing_frame_delta_is_rejected_before_script_lifecycle_side_effects() {
+        let mut simulation =
+            RuntimeSimulation::new(config(Duration::from_millis(10))).expect("simulation");
+        let entity = simulation.world_mut().spawn().expect("spawn");
+        simulation
+            .world_mut()
+            .register_component::<Counter>()
+            .expect("register Counter");
+        simulation
+            .world_mut()
+            .insert(entity, Counter { value: 0 })
+            .expect("insert Counter");
+        simulation
+            .advance(Duration::from_millis(5))
+            .expect("retain fractional fixed-step time");
+
+        let mut script = ScriptInstance::load(
+            "overflow.lua",
+            r#"
+                return {
+                    start = function(self, engine)
+                        engine.components.set(
+                            engine.entity,
+                            "test.runtime_simulation_counter",
+                            { value = 1 }
+                        )
+                    end
+                }
+            "#,
+            ScriptConfig::default(),
+        )
+        .expect("load lifecycle script");
+        script
+            .register_component::<Counter>()
+            .expect("register script component");
+        simulation
+            .attach_script_instance(entity, script)
+            .expect("attach script");
+
+        assert!(matches!(
+            simulation.advance(Duration::MAX),
+            Err(RuntimeSimulationError::FixedStep(
+                FixedStepError::ElapsedTimeOverflow
+            ))
+        ));
+        assert_eq!(
+            simulation.world().get::<Counter>(entity),
+            Some(&Counter { value: 0 }),
+            "start must not run for a frame rejected by accumulator overflow"
+        );
+
+        simulation
+            .advance(Duration::from_millis(5))
+            .expect("valid frame starts attached script");
+        assert_eq!(
+            simulation.world().get::<Counter>(entity),
+            Some(&Counter { value: 1 })
         );
     }
 

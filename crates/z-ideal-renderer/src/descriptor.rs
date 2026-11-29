@@ -372,13 +372,12 @@ impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
                     retained_resources.push(RetainedDescriptorResource::Buffer(write.buffer));
                 }
                 DescriptorResourceWrite::Image(write) => {
-                    if !std::ptr::eq(self._pool.device, write.view.image().device) {
+                    if !std::ptr::eq(self._pool.device, write.view.image().device.as_ref()) {
                         return Err(VulkanError::DescriptorSetDeviceMismatch);
                     }
-                    if write
-                        .sampler
-                        .is_some_and(|sampler| !std::ptr::eq(self._pool.device, sampler.device))
-                    {
+                    if write.sampler.is_some_and(|sampler| {
+                        !std::ptr::eq(self._pool.device, sampler.device.as_ref())
+                    }) {
                         return Err(VulkanError::DescriptorSetDeviceMismatch);
                     }
                     validate_image_descriptor_write(self._pool.device, binding, write)?;
@@ -402,7 +401,7 @@ impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
                 }
                 DescriptorResourceWrite::Sampler(write) => {
                     validate_sampler_descriptor_binding(binding)?;
-                    if !std::ptr::eq(self._pool.device, write.sampler.device) {
+                    if !std::ptr::eq(self._pool.device, write.sampler.device.as_ref()) {
                         return Err(VulkanError::DescriptorSetDeviceMismatch);
                     }
                     let index = image_infos.len();

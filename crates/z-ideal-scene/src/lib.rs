@@ -216,6 +216,100 @@ mod tests {
     }
 
     #[test]
+    fn sibling_order_can_be_changed_for_roots_and_children() {
+        let mut world = World::new();
+        let first_root = world.spawn().expect("first root");
+        let second_root = world.spawn().expect("second root");
+        let third_root = world.spawn().expect("third root");
+        let parent = world.spawn().expect("parent");
+        let first_child = world.spawn().expect("first child");
+        let second_child = world.spawn().expect("second child");
+        let third_child = world.spawn().expect("third child");
+
+        for child in [first_child, second_child, third_child] {
+            world.set_parent(child, Some(parent)).expect("parent child");
+        }
+        assert_eq!(
+            world.root_entities(),
+            vec![first_root, second_root, third_root, parent]
+        );
+        assert_eq!(
+            world.children_of(parent),
+            vec![first_child, second_child, third_child]
+        );
+
+        world.set_sibling_index(third_root, 0).expect("move root");
+        world
+            .set_sibling_index(second_child, 0)
+            .expect("move child");
+        assert_eq!(
+            world.root_entities(),
+            vec![third_root, first_root, second_root, parent]
+        );
+        assert_eq!(
+            world.children_of(parent),
+            vec![second_child, first_child, third_child]
+        );
+        assert_eq!(world.parent_of(second_child), Some(parent));
+
+        assert!(matches!(
+            world.set_sibling_index(first_child, 3),
+            Err(WorldError::Hierarchy(HierarchyError::InvalidSiblingIndex {
+                index: 3,
+                sibling_count: 3
+            }))
+        ));
+    }
+
+    #[test]
+    fn sibling_order_survives_scene_serialization_and_parent_despawn() {
+        let mut world = World::new();
+        let root_a = world.spawn().expect("root A");
+        let root_b = world.spawn().expect("root B");
+        let parent = world.spawn().expect("parent");
+        let child_a = world.spawn().expect("child A");
+        let child_b = world.spawn().expect("child B");
+        world.set_parent(child_a, Some(parent)).expect("parent A");
+        world.set_parent(child_b, Some(parent)).expect("parent B");
+        world.set_sibling_index(root_b, 0).expect("reorder roots");
+        world
+            .set_sibling_index(child_b, 0)
+            .expect("reorder children");
+
+        let json = world.to_scene_json().expect("serialize ordered scene");
+        let mut restored = World::new();
+        restored
+            .load_scene_json(&json)
+            .expect("restore ordered scene");
+        let restored_roots = restored.root_entities();
+        let restored_root_b = restored
+            .entity_for_scene_id(world.scene_entity_id(root_b).expect("root B ID"))
+            .expect("resolve root B");
+        let restored_parent = restored
+            .entity_for_scene_id(world.scene_entity_id(parent).expect("parent ID"))
+            .expect("resolve parent");
+        let restored_child_b = restored
+            .entity_for_scene_id(world.scene_entity_id(child_b).expect("child B ID"))
+            .expect("resolve child B");
+        assert_eq!(restored_roots[0], restored_root_b);
+        assert_eq!(restored.children_of(restored_parent)[0], restored_child_b);
+
+        world.despawn(parent).expect("despawn parent");
+        assert_eq!(world.parent_of(child_a), None);
+        assert_eq!(world.parent_of(child_b), None);
+        assert_eq!(
+            &world.root_entities()[..2],
+            &[root_b, root_a],
+            "pre-existing roots keep their order"
+        );
+        assert_eq!(
+            &world.root_entities()[2..],
+            &[child_b, child_a],
+            "promoted children retain their former sibling order"
+        );
+    }
+
+    #[test]
     fn despawning_parent_detaches_children() {
         let mut world = World::new();
         let parent = world.spawn().expect("parent");

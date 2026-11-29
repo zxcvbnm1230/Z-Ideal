@@ -1,9 +1,17 @@
 //! Packaged game startup, scene loading, script ownership, and runtime loop; no editor dependency.
 #![forbid(unsafe_code)]
 
+mod camera_rays;
+mod first_bounce;
+mod first_bounce_gpu;
 mod gltf_material;
 mod gltf_pbr;
 mod gltf_scene;
+mod path_bsdf;
+mod path_environment;
+mod path_integrator;
+mod path_sampling;
+mod ray_query;
 mod render_scene;
 mod scene_renderer;
 mod script_component;
@@ -12,6 +20,7 @@ mod shadow;
 mod simulation;
 mod ssao;
 mod vulkan_scene;
+mod window_scene;
 
 pub use z_ideal_physics::{
     FixedStepAccumulator, FixedStepConfig, FixedStepConfigError, FixedStepError, FixedStepPlan,
@@ -38,17 +47,47 @@ pub use simulation::{
     RuntimeSimulationError,
 };
 
+pub use camera_rays::{CameraRayGenerationError, generate_perspective_camera_rays};
+pub use first_bounce::{
+    FirstBounceError, PathDirectionalLight, PathMaterial, evaluate_first_bounce,
+    evaluate_first_bounce_with_bvh, evaluate_first_bounce_with_bvh_and_lights,
+    evaluate_first_bounce_with_lights,
+};
+pub use first_bounce_gpu::{
+    FIRST_BOUNCE_COMPUTE_SHADER, FirstBounceGpuError, FirstBounceParameters,
+    GpuPathDirectionalLight, GpuPathMaterial, VulkanFirstBounceRenderer,
+    compile_first_bounce_shader,
+};
 pub use gltf_material::{
-    GltfMaterialError, GltfMaterialTextureResource, GltfMaterialTextureResources,
-    GltfMaterialTextureSet, GltfMaterialTextureViews, GltfMaterialUniform,
-    GltfPbrEnvironmentResources, GltfPbrLocalLight, GltfPbrLocalLightKind, GltfPbrSceneUniform,
-    MAX_GLTF_PBR_LOCAL_LIGHTS, apply_gltf_material_pipeline_state, write_gltf_material_descriptors,
-    write_gltf_pbr_scene_descriptor,
+    GLTF_MATERIAL_UNIFORM_SIZE, GltfMaterialError, GltfMaterialTextureCache,
+    GltfMaterialTextureResource, GltfMaterialTextureResources, GltfMaterialTextureSet,
+    GltfMaterialTextureViews, GltfMaterialUniform, GltfPbrEnvironmentResources, GltfPbrLocalLight,
+    GltfPbrLocalLightKind, GltfPbrSceneUniform, MAX_GLTF_PBR_LOCAL_LIGHTS,
+    apply_gltf_material_pipeline_state, write_gltf_material_descriptors,
+    write_gltf_material_descriptors_with_uniform, write_gltf_pbr_scene_descriptor,
 };
 pub use gltf_pbr::{GLTF_PBR_FRAGMENT_SHADER, GLTF_PBR_VERTEX_SHADER, compile_gltf_pbr_shaders};
 pub use gltf_scene::{
     GltfMeshInstance, GltfNodeName, GltfSceneInstance, GltfSceneInstantiationError,
     ImportedNodeEntity, instantiate_default_gltf_scene, instantiate_gltf_scene,
+};
+pub use path_bsdf::{
+    PathBsdfError, PathBsdfEvaluation, PathBsdfSample, evaluate_metallic_roughness_bsdf,
+    sample_metallic_roughness_bsdf,
+};
+pub use path_environment::{EnvironmentDirectionSample, PathEnvironmentError, PathEnvironmentMap};
+pub use path_integrator::{
+    MAX_PATH_BOUNCES, PathIntegratorError, PathTraceConfig, PathTraceResult, trace_path,
+    trace_path_with_environment_map,
+};
+pub use path_sampling::{
+    HemisphereSample, PathSampler, PathSamplingError, sample_cosine_weighted_hemisphere,
+    spawn_secondary_ray,
+};
+pub use ray_query::{
+    BVH_RAY_QUERY_COMPUTE_SHADER, BvhRayQueryError, GpuRay, GpuRayHit, GpuTriangle,
+    VulkanBvhRayQueryRenderer, compile_bvh_ray_query_shader, decode_ray_hit, encode_bvh_nodes,
+    encode_bvh_primitive_indices, encode_bvh_triangles, encode_query_rays,
 };
 pub use render_scene::{
     RenderMeshInstance, RenderSceneExtractionError, RenderSceneSnapshot, TransparentSortError,
@@ -64,7 +103,12 @@ pub use ssao::{
     VulkanSsaoRendererError, compile_ssao_shader, write_ssao_descriptors,
 };
 pub use vulkan_scene::{
-    GltfMaterialTextureBinding, GltfMaterialTextureSlot, VulkanSceneMeshes, VulkanSceneMeshesError,
+    GltfMaterialTextureBinding, GltfMaterialTextureSlot, PbrSceneRenderQueue, VulkanSceneMeshes,
+    VulkanSceneMeshesError,
+};
+pub use window_scene::{
+    VulkanSceneFrame, VulkanSceneFrameError, gltf_pbr_window_pipeline_config,
+    render_vulkan_material_texture_upload_frame, render_vulkan_scene_frame,
 };
 
 /// Returns the crate's stable package name for diagnostics and tooling.

@@ -3,6 +3,7 @@ use ash::vk;
 
 use crate::memory::MemoryAllocation;
 use crate::{VulkanDevice, VulkanError, api_error};
+use std::{marker::PhantomData, sync::Arc};
 
 /// Options for creating an owned Vulkan image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +58,7 @@ impl Default for ImageViewConfig {
     }
 }
 
-/// Owns a Vulkan image and its suballocation from the device memory pool.
+/// Owns a Vulkan image, its memory suballocation, and shared logical-device ownership.
 ///
 /// Image memory prefers the device-local property. The selected memory type is
 /// retained for inspection because Vulkan implementations may expose different
@@ -65,9 +66,12 @@ impl Default for ImageViewConfig {
 /// queue ownership and image-layout transitions remain explicit caller responsibilities
 /// through the validated barrier and release/acquire APIs.
 pub struct VulkanImage<'device> {
-    pub(super) device: &'device VulkanDevice,
-    handle: vk::Image,
+    // The allocation is dropped before the shared device owner after the image handle
+    // has been destroyed, keeping the allocator and VkDevice alive through teardown.
     _allocation: MemoryAllocation,
+    pub(super) device: Arc<VulkanDevice>,
+    _device_lifetime: PhantomData<&'device VulkanDevice>,
+    handle: vk::Image,
     config: ImageConfig,
     memory_flags: vk::MemoryPropertyFlags,
 }
@@ -75,7 +79,26 @@ pub struct VulkanImage<'device> {
 impl<'device> VulkanImage<'device> {
     /// Creates an image and a compatible suballocation from the device memory pool.
     pub fn new(device: &'device VulkanDevice, config: ImageConfig) -> Result<Self, VulkanError> {
+        Self::create::<'device>(device.shared_owner()?, config)
+    }
+
+    /// Creates an image that retains shared ownership of its logical device.
+    ///
+    /// The returned image has no borrow of the caller's device and can be stored
+    /// alongside a window renderer while retaining correct Vulkan teardown order.
+    pub fn new_owned(
+        device: &VulkanDevice,
+        config: ImageConfig,
+    ) -> Result<VulkanImage<'static>, VulkanError> {
+        Self::create::<'static>(device.shared_owner()?, config)
+    }
+
+    fn create<'target>(
+        device_owner: Arc<VulkanDevice>,
+        config: ImageConfig,
+    ) -> Result<VulkanImage<'target>, VulkanError> {
         validate_image_config(config)?;
+        let device = device_owner.as_ref();
         let info = vk::ImageCreateInfo::default()
             .flags(config.flags)
             .image_type(config.image_type)
@@ -130,10 +153,11 @@ impl<'device> VulkanImage<'device> {
         }
 
         let memory_flags = allocation.property_flags();
-        Ok(Self {
-            device,
-            handle,
+        Ok(VulkanImage {
             _allocation: allocation,
+            device: device_owner,
+            _device_lifetime: PhantomData,
+            handle,
             config,
             memory_flags,
         })

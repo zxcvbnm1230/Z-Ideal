@@ -117,6 +117,9 @@ pub enum PhysicsError {
     /// An event or query referenced a shape not owned by this adapter.
     #[error("Box3D returned an unmapped shape identifier")]
     UnmappedShape,
+    /// A ray query contains a non-finite origin/displacement or a zero displacement.
+    #[error("physics ray query contains an invalid origin or displacement")]
+    InvalidRayCast,
     /// A shape query contains invalid dimensions, transforms or sweep values.
     #[error("physics shape query contains invalid values")]
     InvalidQuery,
@@ -838,8 +841,13 @@ impl PhysicsWorld {
     /// Casts a ray through the world and returns hits sorted by fraction,
     /// then by body handle for equal fractions.
     pub fn cast_ray(&self, ray: PhysicsRayCast) -> Result<Vec<PhysicsRayHit>, PhysicsError> {
-        if !ray.origin.is_finite() || !ray.translation.is_finite() {
-            return Err(PhysicsError::InvalidBodyState);
+        let translation_length_squared = ray.translation.length_squared();
+        if !ray.origin.is_finite()
+            || !ray.translation.is_finite()
+            || !translation_length_squared.is_finite()
+            || translation_length_squared <= 0.0
+        {
+            return Err(PhysicsError::InvalidRayCast);
         }
         let filter = QueryFilter::new()
             .category_bits(ray.category_bits)
@@ -1557,10 +1565,17 @@ mod query_event_tests {
     #[test]
     fn invalid_ray_inputs_are_rejected() {
         let world = zero_gravity_world();
-        assert!(matches!(
-            world.cast_ray(PhysicsRayCast::new(Vec3::splat(f32::NAN), Vec3::ONE,)),
-            Err(PhysicsError::InvalidBodyState)
-        ));
+        for ray in [
+            PhysicsRayCast::new(Vec3::splat(f32::NAN), Vec3::ONE),
+            PhysicsRayCast::new(Vec3::ZERO, Vec3::splat(f32::INFINITY)),
+            PhysicsRayCast::new(Vec3::ZERO, Vec3::ZERO),
+            PhysicsRayCast::new(Vec3::ZERO, Vec3::splat(f32::MAX)),
+        ] {
+            assert!(matches!(
+                world.cast_ray(ray),
+                Err(PhysicsError::InvalidRayCast)
+            ));
+        }
     }
 }
 

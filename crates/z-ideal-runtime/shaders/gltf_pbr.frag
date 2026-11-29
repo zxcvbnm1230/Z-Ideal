@@ -14,6 +14,7 @@ layout(set = 0, binding = 0, std140) uniform MaterialData {
     uvec4 material_flags;
     uvec4 texture_coordinates_0;
     uvec4 texture_coordinates_1;
+    vec4 principled_parameters; // clearcoat, clearcoat roughness, dielectric IOR, reserved
 } material;
 
 layout(set = 0, binding = 1) uniform sampler2D base_color_texture;
@@ -83,6 +84,18 @@ float distribution_ggx(vec3 n, vec3 h, float roughness) {
     return a2 / max(3.14159265 * denominator * denominator, 1e-6);
 }
 
+float distribution_gtr1(vec3 n, vec3 h, float roughness) {
+    float alpha = max(roughness * roughness, 0.001);
+    float alpha_squared = alpha * alpha;
+    float n_dot_h_squared = max(dot(n, h), 0.0);
+    float denominator = 1.0 + (alpha_squared - 1.0) * n_dot_h_squared;
+    if (abs(alpha_squared - 1.0) < 1e-4) {
+        return 1.0 / 3.14159265;
+    }
+    return (alpha_squared - 1.0)
+         / (3.14159265 * log(alpha_squared) * denominator);
+}
+
 float geometry_schlick_ggx(float n_dot_v, float roughness) {
     float r = roughness + 1.0;
     float k = (r * r) / 8.0;
@@ -127,6 +140,7 @@ float directional_shadow_visibility(vec3 position) {
 
 vec3 evaluate_direct_brdf(vec3 n, vec3 v, vec3 l, vec3 base_color,
                           vec3 f0, float metallic, float roughness,
+                          float clearcoat, float clearcoat_roughness,
                           vec3 radiance) {
     float n_dot_l = max(dot(n, l), 0.0);
     float n_dot_v = max(dot(n, v), 0.0);
@@ -141,7 +155,16 @@ vec3 evaluate_direct_brdf(vec3 n, vec3 v, vec3 l, vec3 base_color,
     vec3 specular = (d * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-5);
     vec3 diffuse_weight = (1.0 - f) * (1.0 - metallic);
     vec3 diffuse = diffuse_weight * base_color / 3.14159265;
-    return (diffuse + specular) * radiance * n_dot_l;
+
+    // Disney-style clearcoat is a separate GTR1 dielectric lobe layered above the base.
+    float coat_fresnel = 0.04 + 0.96 * pow(clamp(1.0 - max(dot(h, v), 0.0), 0.0, 1.0), 5.0);
+    float coat_distribution = distribution_gtr1(n, h, clearcoat_roughness);
+    float coat_geometry = geometry_schlick_ggx(n_dot_v, 0.25)
+                        * geometry_schlick_ggx(n_dot_l, 0.25);
+    float coat_specular = clearcoat * coat_distribution * coat_geometry * coat_fresnel
+                        / max(4.0 * n_dot_v * n_dot_l, 1e-5);
+    vec3 base_layer = (diffuse + specular) * (1.0 - clearcoat * coat_fresnel);
+    return (base_layer + vec3(coat_specular)) * radiance * n_dot_l;
 }
 
 void main() {
@@ -160,11 +183,16 @@ void main() {
         n = -n;
     }
     vec3 v = normalize(scene.camera_position.xyz - world_position);
-    vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
+    float ior = material.principled_parameters.z;
+    float dielectric_f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    vec3 f0 = mix(vec3(dielectric_f0), base.rgb, metallic);
+    float clearcoat = material.principled_parameters.x;
+    float clearcoat_roughness = material.principled_parameters.y;
     vec3 directional_l = normalize(-scene.light_direction_intensity.xyz);
     float shadow_visibility = directional_shadow_visibility(world_position);
     vec3 direct = evaluate_direct_brdf(
         n, v, directional_l, base.rgb, f0, metallic, roughness,
+        clearcoat, clearcoat_roughness,
         scene.light_color.rgb * scene.light_direction_intensity.w) * shadow_visibility;
 
     // The fixed-capacity array preserves caller order and bounds fragment work.
@@ -187,7 +215,8 @@ void main() {
             vec3 radiance = light.color_intensity.rgb
                           * light.color_intensity.w * attenuation * spot_factor;
             direct += evaluate_direct_brdf(
-                n, v, local_l, base.rgb, f0, metallic, roughness, radiance);
+                n, v, local_l, base.rgb, f0, metallic, roughness,
+                clearcoat, clearcoat_roughness, radiance);
         }
     }
     float n_dot_v = max(dot(n, v), 0.0);
@@ -204,7 +233,9 @@ void main() {
         screen_space_ao = texture(screen_space_ao_map, ao_uv).r;
     }
     float combined_occlusion = occlusion * mix(1.0, screen_space_ao, scene.shadow_parameters.w);
-    vec3 ambient = scene.ambient_color.rgb * base.rgb * environment_diffuse_weight * combined_occlusion;
+    float view_coat_fresnel = 0.04 + 0.96 * pow(1.0 - n_dot_v, 5.0);
+    vec3 ambient = scene.ambient_color.rgb * base.rgb * environment_diffuse_weight
+                 * (1.0 - clearcoat * view_coat_fresnel) * combined_occlusion;
     float environment_intensity = scene.environment_intensity_max_lod.x;
     float max_specular_lod = scene.environment_intensity_max_lod.y;
     vec3 irradiance = texture(diffuse_irradiance_map, n).rgb;
@@ -218,7 +249,14 @@ void main() {
     float split_sum_b = 0.04 * roughness;
     vec3 specular_ibl = prefiltered
                       * (f0 * split_sum_a + vec3(split_sum_b));
-    vec3 environment = (diffuse_ibl + specular_ibl) * environment_intensity * combined_occlusion;
+    float coat_n_dot_v = max(dot(n, v), 0.0);
+    float coat_fresnel = 0.04 + 0.96 * pow(1.0 - coat_n_dot_v, 5.0);
+    vec3 coat_prefiltered = textureLod(prefiltered_specular_map, reflection,
+                                       clearcoat_roughness * max_specular_lod).rgb;
+    vec3 clearcoat_ibl = coat_prefiltered * clearcoat * coat_fresnel;
+    vec3 environment = ((diffuse_ibl + specular_ibl)
+                       * (1.0 - clearcoat * coat_fresnel) + clearcoat_ibl)
+                     * environment_intensity * combined_occlusion;
     vec3 emissive = texture(emissive_texture,
                             material_uv(material.texture_coordinates_1.x)).rgb
                   * material.emissive_alpha_cutoff.rgb;

@@ -832,6 +832,86 @@ mod tests {
     }
 
     #[test]
+    fn reload_replaces_started_attachment_with_fresh_state_and_preserves_identity() {
+        let (mut world, entities) = world_with_entities(1);
+        let entity = entities[0];
+        let mut host = ScriptHost::new();
+        let id = host
+            .attach(
+                &world,
+                entity,
+                script(
+                    r#"
+                        return {
+                            start = function(self) self.value = 3 end,
+                            update = function(self, dt, engine)
+                                engine.components.set(engine.entity, "test.script_host_counter", { value = self.value })
+                            end
+                        }
+                    "#,
+                ),
+            )
+            .expect("attach original script");
+        assert!(host.start_all(&mut world).is_empty());
+        assert!(host.update_all(&mut world, 0.016).is_empty());
+        assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 3 }));
+
+        host.reload(
+            &mut world,
+            id,
+            r#"
+                return {
+                    start = function(self, engine)
+                        self.value = 10
+                        engine.components.set(engine.entity, "test.script_host_counter", { value = self.value })
+                    end,
+                    update = function(self, dt, engine)
+                        self.value = self.value + 1
+                        engine.components.set(engine.entity, "test.script_host_counter", { value = self.value })
+                    end
+                }
+            "#,
+            ScriptConfig::default(),
+        )
+        .expect("reload with fresh script state");
+
+        assert_eq!(host.attached_entity(id), Some(entity));
+        assert_eq!(host.script_state(id), Some(crate::ScriptState::Started));
+        assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 10 }));
+        assert!(host.update_all(&mut world, 0.016).is_empty());
+        assert_eq!(world.get::<Counter>(entity), Some(&Counter { value: 11 }));
+    }
+
+    #[test]
+    fn failed_fresh_reload_keeps_shutdown_attachment_for_inspection_and_retry() {
+        let (mut world, entities) = world_with_entities(1);
+        let entity = entities[0];
+        let mut host = ScriptHost::new();
+        let id = host
+            .attach(
+                &world,
+                entity,
+                script("return { shutdown = function(self) self.stopped = true end }"),
+            )
+            .expect("attach script");
+        assert!(host.start_all(&mut world).is_empty());
+
+        assert!(matches!(
+            host.reload(&mut world, id, "return 42", ScriptConfig::default(),),
+            Err(ScriptHostError::Script(
+                crate::ScriptError::MissingScriptTable { .. }
+            ))
+        ));
+        assert_eq!(host.len(), 1);
+        assert_eq!(host.attached_entity(id), Some(entity));
+        assert_eq!(host.script_state(id), Some(crate::ScriptState::Shutdown));
+
+        host.reload(&mut world, id, "return {}", ScriptConfig::default())
+            .expect("retry reload from retained shutdown attachment");
+        assert_eq!(host.script_state(id), Some(crate::ScriptState::Started));
+    }
+
+    #[test]
     fn reload_with_state_preserves_attachment_identity_world_and_component_registry() {
         let (mut world, entities) = world_with_entities(1);
         let entity = entities[0];

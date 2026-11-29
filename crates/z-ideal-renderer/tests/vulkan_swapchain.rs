@@ -15,7 +15,7 @@ use z_ideal_renderer::{
     RenderPassAttachmentConfig, RenderPassAttachmentReference, RenderPassConfig,
     RenderPassDependency, RenderPassSubpassConfig, SwapchainConfig, VulkanCommandPool,
     VulkanConfig, VulkanContext, VulkanFrameScheduler, VulkanImage, VulkanQueue, VulkanRenderPass,
-    VulkanSwapchainFramebuffer,
+    VulkanSwapchainFramebuffer, VulkanWindowRenderer, WindowFrameResult,
 };
 
 /// Runs against a Wayland compositor, Vulkan ICD, and Khronos validation layer.
@@ -34,7 +34,10 @@ fn swapchain_frame_submission_presents_with_a_depth_attachment_validation_clean(
             let result = event_loop
                 .create_window(attributes)
                 .map_err(|error| error.to_string())
-                .and_then(|window| run_swapchain_validation(&window));
+                .and_then(|window| {
+                    run_swapchain_validation(&window)?;
+                    run_persistent_window_renderer_validation(&window)
+                });
             self.result = Some(result);
             event_loop.exit();
         }
@@ -347,4 +350,35 @@ fn run_swapchain_validation(window: &Window) -> Result<(), String> {
             "Vulkan validation reported errors: {validation_errors:#?}"
         ))
     }
+}
+
+fn run_persistent_window_renderer_validation(window: &Window) -> Result<(), String> {
+    let mut renderer = VulkanWindowRenderer::new(
+        window,
+        &VulkanConfig {
+            application_name: "Z Ideal persistent window validation".to_owned(),
+            enable_validation: true,
+        },
+        SwapchainConfig::default(),
+    )
+    .map_err(|error| error.to_string())?;
+    for frame_index in 0..3 {
+        let result = renderer
+            .render_clear_frame([0.1, 0.2, 0.3, 1.0])
+            .map_err(|error| error.to_string())?;
+        if result != WindowFrameResult::Presented {
+            return Err(format!(
+                "persistent window frame {frame_index} was not presented: {result:?}"
+            ));
+        }
+    }
+    let messages = renderer
+        .validation_messages()
+        .map_err(|error| error.to_string())?;
+    if !messages.is_empty() {
+        return Err(format!(
+            "persistent window Vulkan validation messages: {messages:?}"
+        ));
+    }
+    Ok(())
 }

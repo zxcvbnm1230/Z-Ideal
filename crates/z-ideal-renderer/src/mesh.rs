@@ -4,8 +4,8 @@ use z_ideal_assets::{ImportedPrimitive, PrimitiveTopology};
 use z_ideal_math::Mat4;
 
 use crate::{
-    BufferConfig, BufferMemoryLocation, CommandBufferRecording, VulkanBuffer, VulkanDevice,
-    VulkanError, VulkanPipelineLayout,
+    BufferBarrier, BufferConfig, BufferMemoryLocation, CommandBufferRecording, CommandPoolConfig,
+    VulkanBuffer, VulkanCommandPool, VulkanDevice, VulkanError, VulkanPipelineLayout, VulkanQueue,
 };
 
 /// Interleaved vertex layout shared by the unlit and glTF PBR mesh pipelines.
@@ -96,6 +96,215 @@ impl MeshGpu {
             vertex_count,
             index_count,
         })
+    }
+
+    /// Validates and uploads multiple triangle primitives with one staging allocation
+    /// and one graphics-queue submission.
+    ///
+    /// Vertex and index data are packed into a host-visible staging buffer. Device-local
+    /// destination buffers are populated by recorded copies, followed by a transfer-write
+    /// to vertex/index-input dependency. Staging memory and destinations are retained by
+    /// the fence-backed submission until completion. The returned meshes therefore use
+    /// device-local memory and need no per-frame host-write visibility barrier.
+    pub fn upload_batch(
+        device: &VulkanDevice,
+        primitives: &[&ImportedPrimitive],
+    ) -> Result<Vec<Self>, MeshUploadError> {
+        if primitives.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        struct Prepared {
+            vertex_count: u32,
+            index_count: u32,
+            vertex_offset: u64,
+            index_offset: u64,
+            vertex_bytes: Vec<u8>,
+            index_bytes: Vec<u8>,
+        }
+
+        let mut prepared = Vec::new();
+        prepared
+            .try_reserve_exact(primitives.len())
+            .map_err(|error| MeshUploadError::HostAllocation(error.to_string()))?;
+        let mut staging_size = 0_u64;
+        for (primitive_index, primitive) in primitives.iter().enumerate() {
+            let item = (|| {
+                if primitive.mode != PrimitiveTopology::Triangles {
+                    return Err(MeshUploadError::UnsupportedTopology(primitive.mode));
+                }
+                let vertices = build_vertices(primitive)?;
+                if primitive.indices.is_empty() || !primitive.indices.len().is_multiple_of(3) {
+                    return Err(MeshUploadError::InvalidPrimitive(
+                        "triangle indices must be non-empty and divisible by three".to_owned(),
+                    ));
+                }
+                if primitive
+                    .indices
+                    .iter()
+                    .any(|index| *index as usize >= vertices.len())
+                {
+                    return Err(MeshUploadError::InvalidPrimitive(
+                        "an index is outside the vertex array".to_owned(),
+                    ));
+                }
+                let vertex_count =
+                    u32::try_from(vertices.len()).map_err(|_| MeshUploadError::TooManyVertices)?;
+                let index_count = u32::try_from(primitive.indices.len())
+                    .map_err(|_| MeshUploadError::TooManyIndices)?;
+                let vertex_bytes = encode_vertices(&vertices)?;
+                let index_bytes = encode_indices(&primitive.indices)?;
+                let vertex_size = u64::try_from(vertex_bytes.len())
+                    .map_err(|_| MeshUploadError::BufferSizeOverflow)?;
+                let index_size = u64::try_from(index_bytes.len())
+                    .map_err(|_| MeshUploadError::BufferSizeOverflow)?;
+                let vertex_offset = staging_size;
+                let next_staging_size = staging_size
+                    .checked_add(vertex_size)
+                    .ok_or(MeshUploadError::BufferSizeOverflow)?;
+                let index_offset = next_staging_size;
+                let next_staging_size = next_staging_size
+                    .checked_add(index_size)
+                    .ok_or(MeshUploadError::BufferSizeOverflow)?;
+                Ok((
+                    Prepared {
+                        vertex_count,
+                        index_count,
+                        vertex_offset,
+                        index_offset,
+                        vertex_bytes,
+                        index_bytes,
+                    },
+                    next_staging_size,
+                ))
+            })()
+            .map_err(|source| MeshUploadError::BatchPrimitive {
+                primitive_index,
+                source: Box::new(source),
+            })?;
+            staging_size = item.1;
+            prepared.push(item.0);
+        }
+
+        let staging_size_usize =
+            usize::try_from(staging_size).map_err(|_| MeshUploadError::BufferSizeOverflow)?;
+        let mut staging_bytes = Vec::new();
+        staging_bytes
+            .try_reserve_exact(staging_size_usize)
+            .map_err(|error| MeshUploadError::HostAllocation(error.to_string()))?;
+        for item in &prepared {
+            staging_bytes.extend_from_slice(&item.vertex_bytes);
+            staging_bytes.extend_from_slice(&item.index_bytes);
+        }
+        if staging_bytes.len() != staging_size_usize {
+            return Err(MeshUploadError::BufferSizeOverflow);
+        }
+
+        let mut staging = VulkanBuffer::new_owned(
+            device,
+            BufferConfig {
+                size: staging_size,
+                usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                memory: BufferMemoryLocation::Upload,
+            },
+        )?;
+        staging.write(0, &staging_bytes)?;
+
+        let mut meshes = Vec::new();
+        meshes
+            .try_reserve_exact(prepared.len())
+            .map_err(|error| MeshUploadError::HostAllocation(error.to_string()))?;
+        for item in &prepared {
+            let vertex_size = u64::try_from(item.vertex_bytes.len())
+                .map_err(|_| MeshUploadError::BufferSizeOverflow)?;
+            let index_size = u64::try_from(item.index_bytes.len())
+                .map_err(|_| MeshUploadError::BufferSizeOverflow)?;
+            let vertex_buffer = VulkanBuffer::new_owned(
+                device,
+                BufferConfig {
+                    size: vertex_size,
+                    usage: vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::VERTEX_BUFFER,
+                    memory: BufferMemoryLocation::DeviceLocal,
+                },
+            )?;
+            let index_buffer = VulkanBuffer::new_owned(
+                device,
+                BufferConfig {
+                    size: index_size,
+                    usage: vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER,
+                    memory: BufferMemoryLocation::DeviceLocal,
+                },
+            )?;
+            meshes.push(Self {
+                vertex_buffer,
+                index_buffer,
+                vertex_count: item.vertex_count,
+                index_count: item.index_count,
+            });
+        }
+
+        let pool = VulkanCommandPool::new(device, CommandPoolConfig::default())?;
+        let mut command_buffer = pool.allocate_primary()?;
+        let mut recording = command_buffer.begin(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
+        let mut barriers = Vec::new();
+        barriers
+            .try_reserve_exact(meshes.len().saturating_mul(2))
+            .map_err(|error| MeshUploadError::HostAllocation(error.to_string()))?;
+        for (item, mesh) in prepared.iter().zip(&meshes) {
+            recording.copy_buffer(
+                &staging,
+                &mesh.vertex_buffer,
+                &[vk::BufferCopy {
+                    src_offset: item.vertex_offset,
+                    dst_offset: 0,
+                    size: u64::try_from(item.vertex_bytes.len())
+                        .map_err(|_| MeshUploadError::BufferSizeOverflow)?,
+                }],
+            )?;
+            recording.copy_buffer(
+                &staging,
+                &mesh.index_buffer,
+                &[vk::BufferCopy {
+                    src_offset: item.index_offset,
+                    dst_offset: 0,
+                    size: u64::try_from(item.index_bytes.len())
+                        .map_err(|_| MeshUploadError::BufferSizeOverflow)?,
+                }],
+            )?;
+            barriers.push(BufferBarrier {
+                buffer: &mesh.vertex_buffer,
+                source_access: vk::AccessFlags::TRANSFER_WRITE,
+                destination_access: vk::AccessFlags::VERTEX_ATTRIBUTE_READ,
+                offset: 0,
+                size: vk::WHOLE_SIZE,
+            });
+            barriers.push(BufferBarrier {
+                buffer: &mesh.index_buffer,
+                source_access: vk::AccessFlags::TRANSFER_WRITE,
+                destination_access: vk::AccessFlags::INDEX_READ,
+                offset: 0,
+                size: vk::WHOLE_SIZE,
+            });
+        }
+        recording.pipeline_barrier(
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::VERTEX_INPUT,
+            vk::DependencyFlags::empty(),
+            &barriers,
+            &[],
+        )?;
+        let executable = recording.end()?;
+        let queue = VulkanQueue::graphics(device);
+        let mut submission = queue.submit(executable, &[], &[], &[])?;
+        if submission.wait(u64::MAX)? != crate::FenceWaitResult::Signaled {
+            return Err(MeshUploadError::Vulkan(VulkanError::Api {
+                operation: "wait for batched mesh upload",
+                result: vk::Result::TIMEOUT,
+            }));
+        }
+        drop(submission);
+        drop(pool);
+        Ok(meshes)
     }
 
     /// Returns the vertex buffer for command recording.
@@ -566,6 +775,13 @@ pub enum MeshUploadError {
     /// Vulkan buffer creation or host upload failed.
     #[error(transparent)]
     Vulkan(#[from] VulkanError),
+    /// CPU validation or encoding failed for one primitive in a batch.
+    #[error("mesh batch primitive {primitive_index}: {source}")]
+    BatchPrimitive {
+        primitive_index: usize,
+        #[source]
+        source: Box<MeshUploadError>,
+    },
     /// The initial mesh renderer supports indexed triangle lists only.
     #[error("unsupported mesh primitive topology: {0:?}")]
     UnsupportedTopology(PrimitiveTopology),

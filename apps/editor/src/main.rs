@@ -13,6 +13,8 @@ use std::{
 use z_ideal_assets::ScriptBuildPipeline;
 use z_ideal_editor::ScriptPackageBuildScheduler;
 
+mod gui;
+
 enum Command {
     Launch,
     Help,
@@ -71,12 +73,16 @@ fn main() -> ExitCode {
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
                 subsystem = z_ideal_editor::CRATE_NAME,
-                "Z Ideal editor foundation initialized"
+                "launching Z Ideal graphical editor"
             );
-            println!(
-                "Z Ideal Editor — foundation build; editor functionality is not implemented yet."
-            );
-            ExitCode::SUCCESS
+            match gui::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!(%error, "graphical editor exited with an error");
+                    eprintln!("editor failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Err(error) => {
             eprintln!("{error}");
@@ -191,6 +197,7 @@ fn print_help() {
            z-ideal-editor-app watch-scripts --source <directory> --output <package-root> [--debounce-ms <milliseconds>]\n\
          \n\
          Commands:\n\
+           (no command) Launch the graphical editor.\n\
            cook-scripts  Discover, validate and cook Lua sources into a versioned package.\n\
            watch-scripts Poll, debounce and publish verified immutable packages when Lua sources change.\n\
          \n\
@@ -208,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn no_arguments_launches_editor_foundation() {
+    fn no_arguments_selects_graphical_editor_launch() {
         assert!(matches!(parse_command([]), Ok(Command::Launch)));
     }
 

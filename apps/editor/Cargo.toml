@@ -11,3 +11,12 @@ z-ideal-editor = { path = "../../crates/z-ideal-editor" }
 z-ideal-core = { path = "../../crates/z-ideal-core" }
 z-ideal-assets = { path = "../../crates/z-ideal-assets" }
 tracing.workspace = true
+
+eframe.workspace = true
+z-ideal-math = { path = "../../crates/z-ideal-math" }
+z-ideal-scene = { path = "../../crates/z-ideal-scene" }
+z-ideal-scripting = { path = "../../crates/z-ideal-scripting" }
+z-ideal-runtime = { path = "../../crates/z-ideal-runtime" }
+
+[dev-dependencies]
+serde_json.workspace = true
