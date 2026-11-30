@@ -49,11 +49,16 @@ in application-owned caches without borrowing the renderer. The ordinary constru
 remain available with their existing borrow-scoped types. Owned texture uploads accept
 shorter-lived command recordings while checking device identity; the caller still
 keeps the owned texture alive through submission completion. Image views remain
-borrowed from their image, preserving view-before-image destruction order.
+borrowed from their image, preserving view-before-image destruction order. Descriptor
+resource leases retain the exact buffer, image-view, and sampler objects they reference;
+`DescriptorSetLeaseRef` exposes lease-scoped opaque identities and image descriptor
+layouts so higher-level coordinators can validate resource declarations without
+extending raw-handle lifetimes. These accessors are valid only while the lease remains
+alive; they do not perform synchronization or layout transitions.
 
 ## Path-tracing acceleration foundation
 
-The renderer exposes a deterministic CPU BVH reference implementation (`CpuBvh`) with a flattened 48-byte node layout, stable source primitive IDs, validated normalized rays, AABB traversal, and nearest two-sided triangle intersections. The node and primitive-index arrays are designed for explicit upload to storage buffers by a future compute path tracer. This is an acceleration-data and correctness foundation only: it does not create Vulkan acceleration structures, dispatch a path-tracing shader, or provide global illumination. The current implementation uses median centroid splits and leaves of up to four triangles; a surface-area heuristic builder and GPU traversal are future work.
+The renderer exposes a deterministic CPU BVH reference implementation (`CpuBvh`) with a flattened 48-byte node layout, stable source primitive IDs, validated normalized rays, AABB traversal, and nearest two-sided triangle intersections. The runtime consumes its flattened node, triangle, and primitive-index arrays through a Vulkan compute ray-query stage and compares GPU hit records against this CPU reference in an ignored validation-layer integration test. This is an acceleration and first-bounce shading foundation only: it does not create Vulkan hardware acceleration structures or provide multi-bounce global illumination. The current builder uses median centroid splits and leaves of up to four triangles; a surface-area heuristic builder remains future work.
 
 ## Validation
 
@@ -68,3 +73,22 @@ those tests as unavailable rather than treating ignored tests as passed.
 ### Device-local indexed mesh uploads
 
 MeshGpu::upload_batch validates a batch of triangle primitives, packs their vertex/index payloads into one host-visible staging allocation, allocates device-local vertex/index destinations, and records all copies in one graphics-queue submission. A transfer-write to vertex-input barrier is recorded after the copies. Staging and destination buffers are retained by the fence-backed submission until its completion is acknowledged. Runtime scene mesh resolution uses this batched path; the single-primitive MeshGpu::upload API remains available as a direct host-visible upload path. The runtime's explicit pre-draw barrier orders the completed transfer writes before subsequent vertex/index reads.
+
+
+Compute shader reflection includes the SPIR-V `LocalSize` execution mode as
+`ShaderReflection::local_workgroup_size`. This lets dispatch planners derive
+workgroup counts from the compiled shader interface instead of repeating GLSL
+local-size constants in host code. Non-compute shaders expose no local workgroup
+size.
+
+
+## Reflected descriptor-set layouts
+
+DescriptorSetLayoutConfig::from_shader_reflections derives a sorted set layout
+from compiled shader reflection. It merges matching bindings across shader stages
+by combining stage visibility and rejects conflicting descriptor types or array
+lengths. Bindings belonging to other set indices are ignored, allowing callers to
+derive each set independently without duplicating GLSL binding declarations in
+Rust. DescriptorPoolConfig::for_layout also derives checked descriptor-type capacities
+for multiple copies of one layout. Resource writes and access/synchronization declarations remain explicit;
+reflection describes the interface, not the resources to bind or their hazards.

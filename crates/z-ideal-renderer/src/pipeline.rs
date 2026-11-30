@@ -69,6 +69,36 @@ impl<'pipeline, 'layouts, 'device> VulkanComputePipeline<'pipeline, 'layouts, 'd
         })
     }
 
+    /// Returns the exact pipeline layout used to create this pipeline.
+    ///
+    /// Descriptor binding and push-constant recording must use this layout;
+    /// merely supplying a structurally similar layout is not sufficient when
+    /// push-constant ranges or descriptor-set compatibility differ.
+    #[must_use]
+    pub const fn layout(&self) -> &'pipeline VulkanPipelineLayout<'layouts, 'device> {
+        self._layout
+    }
+
+    /// Returns the reflected local invocation dimensions of the retained compute shader.
+    ///
+    /// The dimensions come from the SPIR-V `LocalSize` execution mode used to
+    /// create this pipeline, so dispatch schedulers do not need to duplicate
+    /// shader workgroup constants in their stage metadata.
+    #[must_use]
+    pub const fn local_workgroup_size(&self) -> Option<[u32; 3]> {
+        self._shader.reflection().local_workgroup_size
+    }
+
+    /// Returns the reflected byte size of the retained shader push-constant block.
+    ///
+    /// `None` means the shader does not declare push constants. Dispatch
+    /// coordinators should require an exact payload match rather than merely
+    /// checking that an arbitrary payload fits the pipeline layout.
+    #[must_use]
+    pub const fn push_constant_size(&self) -> Option<u32> {
+        self._shader.reflection().push_constant_size
+    }
+
     /// Returns the raw Vulkan pipeline handle.
     #[must_use]
     pub const fn handle(&self) -> vk::Pipeline {

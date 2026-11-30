@@ -165,6 +165,22 @@ impl PathEnvironmentMap {
         &self.pixels
     }
 
+    /// Returns the cumulative luminance-times-solid-angle weights used by sampling.
+    ///
+    /// Values are `f64` to preserve the CPU reference distribution. The final
+    /// entry equals the total weight; an all-black map stores cumulative solid
+    /// angle instead, yielding a uniform-solid-angle fallback.
+    #[must_use]
+    pub fn sampling_cdf(&self) -> &[f64] {
+        &self.cdf
+    }
+
+    /// Returns the total weight represented by [`Self::sampling_cdf`].
+    #[must_use]
+    pub const fn total_sampling_weight(&self) -> f64 {
+        self.total_weight
+    }
+
     /// Samples a direction using the map's luminance-weighted distribution.
     pub fn sample(
         &self,

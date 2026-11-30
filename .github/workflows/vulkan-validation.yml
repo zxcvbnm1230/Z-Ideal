@@ -56,6 +56,14 @@ jobs:
         run: cargo test -p z-ideal-runtime --all-features --test vulkan_scene -- --ignored --nocapture
       - name: Run runtime SSAO compute and readback validation
         run: cargo test -p z-ideal-runtime --all-features --test vulkan_ssao -- --ignored --nocapture
+      - name: Run BVH ray-query and first-bounce compute validation
+        run: cargo test -p z-ideal-runtime --all-features --test vulkan_ray_query -- --ignored --nocapture
+      - name: Run complete path-tracing plan, queue, and CPU parity validation
+        run: cargo test -p z-ideal-runtime --all-features --test vulkan_path_trace_execution -- --ignored --nocapture
+      - name: Run GPU emissive-triangle sampling validation
+        run: cargo test -p z-ideal-runtime --all-features --test vulkan_emissive_sample -- --ignored --nocapture
+      - name: Run GPU complementary emissive-hit MIS validation
+        run: cargo test -p z-ideal-runtime --all-features --test vulkan_emissive_hit_mis -- --ignored --nocapture
       - name: Start headless Wayland compositor
         run: |
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"

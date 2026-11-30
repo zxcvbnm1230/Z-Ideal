@@ -1,0 +1,87 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Ray { vec4 origin_min; vec4 direction_max; };
+struct Hit { vec4 result; uvec4 metadata; };
+
+layout(set = 0, binding = 0, std430) readonly buffer Rays { Ray values[]; } rays;
+layout(set = 0, binding = 1, std430) readonly buffer Hits { Hit values[]; } hits;
+layout(set = 0, binding = 2, std430) readonly buffer EnvironmentPixels { vec4 values[]; } environment_pixels;
+layout(set = 0, binding = 3, std430) buffer BounceRadiance { vec4 values[]; } bounce_radiance;
+
+layout(push_constant) uniform Parameters {
+    uint ray_count;
+    uint environment_width;
+    uint environment_height;
+    uint reserved;
+} parameters;
+
+const float PI = 3.14159265358979323846;
+const float TAU = 6.28318530717958647692;
+
+bool finite_vec3(vec3 value) {
+    return all(not(isnan(value))) && all(not(isinf(value)));
+}
+
+vec3 fetch_environment(ivec2 coordinate) {
+    int width = int(parameters.environment_width);
+    int height = int(parameters.environment_height);
+    int x = ((coordinate.x % width) + width) % width;
+    int y = clamp(coordinate.y, 0, height - 1);
+    return environment_pixels.values[uint(y) * parameters.environment_width + uint(x)].rgb;
+}
+
+vec3 evaluate_environment(vec3 direction) {
+    float u = mod(atan(direction.z, direction.x) / TAU + 0.5, 1.0);
+    float v = clamp(acos(clamp(direction.y, -1.0, 1.0)) / PI, 0.0, 1.0);
+    vec2 texel = vec2(u * float(parameters.environment_width) - 0.5,
+                      v * float(parameters.environment_height) - 0.5);
+    ivec2 lower = ivec2(floor(texel));
+    vec2 fraction = fract(texel);
+    vec3 top = mix(fetch_environment(lower),
+                   fetch_environment(lower + ivec2(1, 0)), fraction.x);
+    vec3 bottom = mix(fetch_environment(lower + ivec2(0, 1)),
+                      fetch_environment(lower + ivec2(1, 1)), fraction.x);
+    return mix(top, bottom, fraction.y);
+}
+
+void fail_record(uint index) {
+    bounce_radiance.values[index] = vec4(0.0, 0.0, 0.0, -1.0);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= parameters.ray_count) return;
+
+    if (parameters.environment_width == 0u || parameters.environment_height == 0u
+        || parameters.reserved != 0u) {
+        fail_record(index);
+        return;
+    }
+
+    // Only misses receive environment radiance. Clear surface hits and inactive
+    // queue slots so reusing this per-bounce output cannot leak stale radiance.
+    if (hits.values[index].metadata.y != 0u) {
+        // A prior surface-lighting stage owns hit radiance. Environment
+        // evaluation must leave it untouched and only fill escaped paths.
+        return;
+    }
+    vec3 direction = rays.values[index].direction_max.xyz;
+    float direction_length2 = dot(direction, direction);
+    if (direction_length2 == 0.0) {
+        bounce_radiance.values[index] = vec4(0.0);
+        return;
+    }
+    if (!finite_vec3(direction) || abs(direction_length2 - 1.0) > 1.0e-3) {
+        fail_record(index);
+        return;
+    }
+
+    vec3 radiance = evaluate_environment(direction);
+    if (!finite_vec3(radiance) || any(lessThan(radiance, vec3(0.0)))) {
+        fail_record(index);
+        return;
+    }
+    bounce_radiance.values[index] = vec4(radiance, 0.0);
+}

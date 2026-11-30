@@ -197,3 +197,245 @@ The ignored integration test `vulkan_ray_query::bvh_ray_query_compute_matches_cp
 ```sh
 cargo test -p z-ideal-runtime --all-features --test vulkan_ray_query -- --ignored --nocapture
 ```
+
+## GPU multi-bounce path-tracing progress
+
+### Per-bounce radiance combination
+
+The dispatch plan now inserts PathRadianceAccumulate after both next-event
+evaluation stages on every bounce, including the terminal bounce. It combines
+the emissive-hit result and the environment/emissive NEE contributions after
+weighting them by the current path throughput. On non-terminal bounces, the
+queue-advance stage still adds throughput-weighted environment-miss radiance
+while producing the next queue slot. On the terminal bounce,
+PathRadianceAccumulateParameters::for_plan_dispatch enables the environment
+miss input because no queue-advance stage follows. The environment-miss shader
+clears its per-path output for surface hits and inactive slots so a reused
+bounce-radiance buffer cannot leak a previous iteration's value.
+
+The accumulator consumes caller-provided emissive-hit and NEE buffers plus the
+plan-owned throughput, accumulated-radiance, and bounce-radiance queue buffers.
+Its shader interface is reflected with the other stage layouts; command recording
+and complete scene-resource assembly remain responsibilities of the executor.
+
+The emissive-hit MIS stage now writes a complete per-path output record on every
+invocation. It clears misses and non-emissive hits itself, preserves full material
+emission for primary camera hits, and applies the balance-heuristic weight to
+secondary BSDF-hit emission. It no longer reads a prefilled emission value from
+its output buffer, so callers may allocate/clear that buffer without depending on
+an earlier producer to seed emissive radiance.
+A zero-emitter scene is also a valid input: the stage writes zero emissive
+contribution for every path instead of rejecting the dispatch.
+
+The ignored Vulkan integration test `radiance_accumulation_compute_matches_cpu_reference_for_terminal_and_nonterminal_bounces`
+executes the accumulator on two deterministic path records and compares GPU readback
+against the CPU throughput-weighted sum with and without terminal-bounce miss radiance.
+It also checks the output alpha marker and Vulkan validation-layer errors. Run it on a
+Vulkan host with:
+
+```sh
+cargo test -p z-ideal-runtime --all-features --test vulkan_path_trace_execution radiance_accumulation_compute_matches_cpu_reference_for_terminal_and_nonterminal_bounces -- --ignored --nocapture
+```
+
+
+### Dispatch parameter and shader ABI validation
+
+Queue advancement exposes `PathQueueStepParameters::for_plan_dispatch`, which
+returns a zero-reserved, path-count-matched parameter block only for an actual
+`PathQueueAdvance` entry. The queue-step, roulette, secondary-bounce, and
+progressive-radiance shaders also reject invalid reserved push-constant fields
+inside the shader. This keeps the ABI defensive even when callers record stages
+through the generic path-trace coordinator rather than a stage-specific recorder.
+
+
+## Multi-bounce path-tracing execution setup
+
+The runtime exposes a complete stage setup sequence:
+
+1. Compile the stage descriptor schemas with `PathTraceDescriptorLayoutSet::compile`.
+2. Create the thirteen Vulkan descriptor layouts with `create_vulkan_layouts`.
+3. Compile/create shader modules with `compile_path_trace_shader_modules`.
+4. Create pipeline layouts from reflected push-constant sizes with `create_pipeline_layouts`.
+5. Create and retain all stage pipelines in `VulkanPathTracePipelines` and borrow its `registry` for command construction.
+6. Create plan-sized per-stage descriptor pools with `VulkanPathTraceDescriptorPools::new`, then allocate one descriptor set per plan dispatch with `allocate_plan_sets`.
+7. Build one `PathTraceSceneBindings` map and resolve each dispatch through `PathTraceStageResources::from_plan_dispatch_with_scene`; this injects queue buffers using the plan's ping-pong parity.
+8. Write each stage's semantic resources to its descriptor set, create `PathTraceStageCommand` entries in plan order, and record them with `PathTraceExecutionCoordinator`.
+
+The shader modules and pipeline-layout arrays must outlive `VulkanPathTracePipelines`;
+the descriptor-layout array must outlive its pipeline layouts; and descriptor pools,
+scene buffers, path queues, and descriptor resource leases must remain alive through
+submission completion. The coordinator derives inter-dispatch buffer/image hazards
+and preflights the entire command table before recording.
+
+The full-plan integration path now submits the recorded primary command buffer
+and waits for its fence. Descriptor leases, pipeline owners, scene and queue
+buffers, shader modules, layouts, and descriptor pools remain alive until that
+fence signals. `VulkanPathQueueResources::new_for_plan` allocates separate
+random-input buffer sets for every query iteration, and plan-based descriptor
+resolution binds the environment, emitter, BSDF, and roulette inputs using the
+dispatch bounce index. The complete-plan test generates deterministic samples
+for every bounce before recording, so later host uploads cannot overwrite data
+read by earlier dispatches in the same command stream.
+
+The synthetic complete-plan fixture remains useful for checking stage ordering
+and retained resource lifetimes, but it is no longer the only end-to-end check.
+The scene-backed terminal and one-scattering-event regressions below now read
+back resolved radiance and compare it against the CPU path integrator.
+
+
+The ignored Vulkan integration test
+`records_complete_multibounce_plan_with_real_stage_pipelines_and_scene_descriptors`
+exercises the full setup, records and submits a complete multi-bounce command
+buffer with real stage pipelines, plan-sized descriptor sets, shared scene
+bindings, ping-pong queue resources, bounce-local random inputs, reflected push
+constants, and coordinator-derived barriers. It waits for the submission fence
+before releasing any retained resources. Its scene-role buffers and push
+constants are still synthetic, so it validates execution and lifetime rather
+than physically meaningful radiance.
+Run it on a Vulkan host with:
+
+```sh
+cargo test -p z-ideal-runtime --all-features --test vulkan_path_trace_execution records_complete_multibounce_plan_with_real_stage_pipelines_and_scene_descriptors -- --ignored --nocapture
+```
+
+
+### Primary path-queue initialization
+
+Use `VulkanPathQueueResources::write_primary_paths` before the first path
+dispatch. It uploads the camera-ray records into parity slot zero, initializes
+per-path throughput to linear RGB `(1, 1, 1)`, clears accumulated radiance, and resets previous-vertex MIS state
+in one packed staging allocation and one ordered transfer submission. The
+method validates that exactly one ray is supplied per queue slot and waits for
+the upload fence before releasing staging resources. The lower-level
+`write_initial_rays` method remains available for ray-query-only callers, but
+does not initialize path throughput or accumulated radiance and is not a
+complete path-integrator initialization operation.
+
+
+### Persistent path-trace scene resources
+
+Create one VulkanPathTraceSceneResources with the CPU BVH, source-ordered
+PathMaterial array, and linear PathEnvironmentMap before recording a render
+plan. The owner uploads and retains the immutable BVH arrays, materials,
+environment texels and importance CDF, and compact emitter-index table. Call
+bindings() to obtain a validated PathTraceSceneBindings map containing the
+seven immutable scene roles. Keep the scene owner alive through all descriptor
+leases and GPU submissions that reference its buffers.
+
+Use path_trace_stage_push_constants for each dispatch index. It derives all
+stage counts and terminal-bounce flags from the plan and scene, and encodes the
+16-byte ABI for all thirteen stages. PathTraceStageParameterConfig supplies the
+secondary-ray maximum distance and progressive accumulation reset flag.
+
+
+### Per-bounce MIS state and environment proposal PDFs
+
+The persistent path queue now owns a 32-byte previous-vertex record per path.
+`write_primary_paths` clears these records along with ray/throughput/radiance
+state. Every valid `SecondaryBounce` writes the exact, unoffset surface position
+and the full diffuse/GGX mixture PDF used for its continuation; misses and null
+continuations clear the record. The following bounce's emissive-hit MIS stage
+uses this state for the competing uniform-emitter proposal.
+
+Environment-miss MIS reads the same previous-vertex record and the retained
+normalized high/low environment CDF. It derives the direction's texel probability
+and lat-long texel solid angle directly, so the environment PDF matches the
+importance sampler rather than relying on a separately prefilled PDF buffer.
+A primary camera miss keeps full environment radiance, and a zero-probability
+environment texel correctly gives the BSDF proposal full weight. The environment
+miss evaluation stage also preserves radiance already written for surface hits.
+
+These changes close the per-bounce previous-vertex and environment-PDF producer
+gaps. Bounce-local random inputs are now generated from the same deterministic
+CPU sampler stream and bound by stage role and dispatch bounce index. Full-plan
+submission and fence-backed lifetime are exercised by the Vulkan integration
+test. Scene-backed terminal and one-scattering-event execution, final radiance
+readback, and per-path quantitative comparisons against the CPU path integrator
+are covered by the Vulkan regressions below. Deeper scattering, roulette, and
+progressive multi-sample image parity remain outstanding.
+
+
+### Bounce-local random-input ownership
+
+Use `VulkanPathQueueResources::new_for_plan` rather than `new` for a complete
+plan. It allocates one environment, emitter, BSDF, and roulette random-input
+buffer set per planned query iteration. Call
+`generate_and_write_bounce_samples(sample_index, bounce_index)` for every
+planned bounce before recording the full command buffer. The plan resolver
+selects the matching buffer through four distinct semantic descriptor roles;
+all sample buffers remain owned by the queue resource bundle until the full
+submission completes. `new` remains the one-set convenience constructor for
+single-bounce or isolated-stage use.
+
+
+### Scene-backed terminal GPU radiance parity
+
+The ignored Vulkan test
+`complete_gpu_path_radiance_matches_cpu_trace_path_reference` runs the complete
+zero-scattering terminal plan against an uploaded BVH, material, and constant
+linear environment. It exercises both primary emissive hits and environment
+misses, submits the real stage pipelines, waits for completion, reads resolved
+GPU radiance, and compares each RGB channel with CPU `trace_path` using a
+1e-4 absolute tolerance. It validates Khronos diagnostics as well. Secondary
+scattering, roulette, non-terminal queue advancement, nonzero-BSDF NEE, and
+progressive multi-sample parity remain follow-up coverage. Run it on a Vulkan
+host with:
+
+```sh
+cargo test -p z-ideal-runtime --all-features --test vulkan_path_trace_execution complete_gpu_path_radiance_matches_cpu_trace_path_reference -- --ignored --nocapture
+```
+
+
+### Scene-backed secondary-bounce GPU radiance parity
+
+The ignored Vulkan test
+`complete_gpu_secondary_bounce_radiance_matches_cpu_trace_path_reference`
+executes a complete one-scattering-event plan against a real uploaded BVH,
+diffuse material, and constant one-texel lat-long environment. It covers
+primary surface hits, environment next-event estimation, BSDF continuation,
+non-terminal radiance accumulation, ping-pong queue advancement, terminal
+secondary-ray misses, and primary misses carried through the queue. The CPU
+reference uses `trace_path_with_environment_map`, matching the GPU's lat-long
+proposal and per-sample mapping. All resolved RGB channels are compared at
+1e-4 absolute tolerance, and Vulkan validation errors fail the test.
+
+Inactive fixed-index paths retain zero throughput and a finite sentinel ray
+when the queue advances. This lets later unconditional plan stages validate
+their ray records while zero throughput prevents those slots from contributing
+radiance. Run the regression on a Vulkan host with:
+
+```sh
+cargo test -p z-ideal-runtime --all-features --test vulkan_path_trace_execution complete_gpu_secondary_bounce_radiance_matches_cpu_trace_path_reference -- --ignored --nocapture
+```
+
+
+### Scene-backed Russian-roulette GPU parity
+
+The ignored Vulkan regression
+`complete_gpu_russian_roulette_radiance_matches_cpu_trace_path_reference`
+uses the same real-BVH diffuse-scene fixture as the one-scattering parity test,
+but enables roulette at the first scattering event. It compares the final
+resolved GPU radiance against `trace_path_with_environment_map` at 1e-4
+absolute tolerance and asserts that the deterministic fixture exercises both
+roulette survival and termination. The queue's zero-throughput sentinel is
+preserved by the roulette stage, allowing the remainder of the fixed-index
+plan to execute safely after either queue advancement or roulette termination.
+Run it on a Vulkan host with:
+
+```sh
+cargo test -p z-ideal-runtime --all-features --test vulkan_path_trace_execution complete_gpu_russian_roulette_radiance_matches_cpu_trace_path_reference -- --ignored --nocapture
+```
+
+
+### Scene-backed emissive NEE GPU parity
+
+`complete_gpu_emissive_nee_radiance_matches_cpu_trace_path_reference` adds a real two-triangle scene with a diffuse receiver and a separate emissive triangle. It uses a black environment so the receiver's direct emitter connection is the only radiance source, verifies the CPU reference actually receives nonzero emitter lighting, and compares every resolved GPU RGB channel against `trace_path_with_environment_map` at `1e-4` absolute tolerance. The full planned compute flow, scene uploads, descriptors, queue resources, submission fence, and readback are exercised.
+
+The test exposed a shadow-ray self-occlusion error in the GPU emissive NEE shader. Its ray origin is offset along the geometric normal, so the sampled emitter's intersection advances by `epsilon / cos(theta)` along the light direction, not simply `epsilon`. The old `distance - epsilon` limit could therefore still include the sampled emitter triangle as an occluder. The shader now ends the visibility interval before that target surface using the normal-projected offset. The CPU/GPU scene-backed emitter test passes with the same strict radiance tolerance.
+
+
+### End-to-end two-sample progressive GPU parity
+
+`complete_gpu_two_sample_progressive_radiance_matches_cpu_trace_path_reference` now submits the complete scene-backed terminal path plan twice for the same fixed-index pixels, using independent deterministic sample indices. The first invocation resets persistent accumulation; the second preserves it and uses an explicit compute-write to compute-read/write dependency before accumulation. Per-invocation scratch is reset and descriptors/resource maps are rebuilt between submissions, while the accumulation and resolved buffers remain alive. After both fences signal, the test verifies each pixel's accumulation count is exactly two and compares both the stored radiance sum and resolved average against the sum/average of two separately seeded CPU `trace_path` evaluations at `1e-4` absolute tolerance.
+
+This covers repeated full-plan submission and persistent GPU accumulation state for the terminal scene-backed fixture. The fixture's terminal emissive-hit and environment-miss radiance is deterministic, so it validates sample indexing, state retention, synchronization, counts, and averaging but does not yet measure stochastic image convergence or multi-bounce progressive variance.

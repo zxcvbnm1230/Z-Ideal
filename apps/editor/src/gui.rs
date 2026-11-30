@@ -22,8 +22,8 @@ use z_ideal_editor::{
 };
 use z_ideal_math::{PerspectiveCamera, Quat, Transform, Vec3};
 use z_ideal_runtime::{
-    GltfMeshInstance, GltfNodeName, RenderSceneSnapshot, ScriptSet, extract_render_scene,
-    instantiate_default_gltf_scene,
+    GltfMeshInstance, GltfNodeName, MAX_SCRIPT_REFERENCES_PER_ENTITY, RenderSceneSnapshot,
+    ScriptReference, ScriptSet, extract_render_scene, instantiate_default_gltf_scene,
 };
 use z_ideal_scene::{Collider, ColliderShape, Entity, RigidBody, RigidBodyType, World};
 use z_ideal_scripting::{MAX_SCRIPT_SOURCE_BYTES, ScriptConfig, ScriptInstance};
@@ -142,6 +142,7 @@ struct EditorApp {
     diagnostics: ScriptDiagnosticsPanel,
     script_package_path: String,
     script_source_path: String,
+    script_reference_input: String,
     scene_path: String,
     current_scene_path: Option<PathBuf>,
     selected_entity: Option<Entity>,
@@ -188,6 +189,7 @@ impl EditorApp {
             diagnostics: ScriptDiagnosticsPanel::default(),
             script_package_path: String::new(),
             script_source_path: String::new(),
+            script_reference_input: String::new(),
             scene_path: String::new(),
             current_scene_path: None,
             selected_entity: None,
@@ -1153,8 +1155,91 @@ impl EditorApp {
                 }
             }
         }
+        self.draw_gltf_inspector(ui, entity);
         self.draw_physics_inspector(ui, entity);
         self.draw_camera_inspector(ui, entity);
+        self.draw_script_set_inspector(ui, entity);
+    }
+
+    fn update_gltf_node_name(
+        &mut self,
+        entity: Entity,
+        name: Option<GltfNodeName>,
+    ) -> Result<(), String> {
+        let name = match name {
+            Some(name) => {
+                let value = name.value.trim();
+                if value.is_empty() {
+                    return Err(
+                        "glTF node names must not be empty; remove the name instead.".to_owned(),
+                    );
+                }
+                if value.len() > 1_024 {
+                    return Err("glTF node names may not exceed 1,024 UTF-8 bytes.".to_owned());
+                }
+                if value.chars().any(char::is_control) {
+                    return Err("glTF node names may not contain control characters.".to_owned());
+                }
+                Some(GltfNodeName {
+                    value: value.to_owned(),
+                })
+            }
+            None => None,
+        };
+        let checkpoint = self.capture_scene_change()?;
+        match name {
+            Some(name) => self.authoring_world.insert(entity, name).map(|_| ()),
+            None => self
+                .authoring_world
+                .remove::<GltfNodeName>(entity)
+                .map(|_| ()),
+        }
+        .map_err(|error| format!("glTF node-name edit rejected: {error}"))?;
+        self.commit_scene_change(checkpoint);
+        Ok(())
+    }
+
+    fn draw_gltf_inspector(&mut self, ui: &mut egui::Ui, entity: Entity) {
+        let mesh = self
+            .authoring_world
+            .get::<GltfMeshInstance>(entity)
+            .cloned();
+        let existing_name = self.authoring_world.get::<GltfNodeName>(entity).cloned();
+        if mesh.is_none() && existing_name.is_none() {
+            return;
+        }
+
+        ui.collapsing("glTF Node", |ui| {
+            if let Some(mesh) = &mesh {
+                ui.label(format!("Source: {}", mesh.source_uri));
+                ui.label(format!("Mesh index: {}", mesh.mesh_index));
+                ui.label(format!("Source node: {}", mesh.source_node_index));
+            }
+            let mut name = existing_name
+                .as_ref()
+                .map_or_else(String::new, |component| component.value.clone());
+            ui.horizontal(|ui| {
+                ui.label("Node name");
+                ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Apply name").clicked() {
+                    let next = (!name.trim().is_empty()).then(|| GltfNodeName {
+                        value: name.clone(),
+                    });
+                    self.status = Some(match self.update_gltf_node_name(entity, next) {
+                        Ok(()) => "glTF node name updated.".to_owned(),
+                        Err(error) => error,
+                    });
+                }
+                if existing_name.is_some() && ui.button("Remove name").clicked() {
+                    self.status = Some(match self.update_gltf_node_name(entity, None) {
+                        Ok(()) => "glTF node name removed.".to_owned(),
+                        Err(error) => error,
+                    });
+                }
+            });
+        });
     }
 
     fn update_camera(
@@ -1239,6 +1324,117 @@ impl EditorApp {
         if let Some(update) = camera_update {
             self.status = Some(match self.update_camera(entity, update) {
                 Ok(()) => "Perspective Camera component updated.".to_owned(),
+                Err(error) => error,
+            });
+        }
+    }
+
+    fn update_script_set(
+        &mut self,
+        entity: Entity,
+        scripts: Option<ScriptSet>,
+    ) -> Result<(), String> {
+        let checkpoint = self.capture_scene_change()?;
+        match scripts {
+            Some(scripts) => self.authoring_world.insert(entity, scripts).map(|_| ()),
+            None => self.authoring_world.remove::<ScriptSet>(entity).map(|_| ()),
+        }
+        .map_err(|error| format!("Script Set edit rejected: {error}"))?;
+        self.commit_scene_change(checkpoint);
+        Ok(())
+    }
+
+    fn draw_script_set_inspector(&mut self, ui: &mut egui::Ui, entity: Entity) {
+        let existing = self.authoring_world.get::<ScriptSet>(entity).cloned();
+        let mut updated = existing.clone().unwrap_or_default();
+        let mut changed = false;
+        let mut remove_index = None;
+        let mut move_script: Option<(usize, bool)> = None;
+        let mut add_requested = false;
+
+        ui.collapsing("Lua Scripts", |ui| {
+            ui.weak(
+                "Script URIs relative to assets/scripts/. Use arrows to change attachment order.",
+            );
+            let script_count = updated.scripts.len();
+            for (index, reference) in updated.scripts.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(&mut reference.enabled, reference.uri.to_string())
+                        .changed();
+                    if ui.add_enabled(index > 0, egui::Button::new("↑")).clicked() {
+                        move_script = Some((index, true));
+                    }
+                    if ui
+                        .add_enabled(index + 1 < script_count, egui::Button::new("↓"))
+                        .clicked()
+                    {
+                        move_script = Some((index, false));
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove_index = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove_index {
+                updated.scripts.remove(index);
+                changed = true;
+            } else if let Some((index, move_up)) = move_script {
+                changed |= move_script_reference(&mut updated, index, move_up);
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.script_reference_input)
+                        .hint_text("player.lua"),
+                );
+                add_requested = ui.button("Add script").clicked();
+            });
+            if updated.scripts.len() >= MAX_SCRIPT_REFERENCES_PER_ENTITY {
+                ui.weak(format!(
+                    "Maximum of {MAX_SCRIPT_REFERENCES_PER_ENTITY} scripts per entity reached."
+                ));
+            }
+        });
+
+        if add_requested {
+            let entered = self.script_reference_input.trim();
+            if entered.is_empty() {
+                self.status = Some("Enter a script URI relative to assets/scripts/.".to_owned());
+                return;
+            }
+            match AssetUri::new(entered) {
+                Ok(uri) => {
+                    if updated.scripts.len() >= MAX_SCRIPT_REFERENCES_PER_ENTITY {
+                        self.status = Some(format!(
+                            "An entity may reference at most {MAX_SCRIPT_REFERENCES_PER_ENTITY} scripts."
+                        ));
+                        return;
+                    }
+                    updated.scripts.push(ScriptReference::new(uri));
+                    changed = true;
+                    self.script_reference_input.clear();
+                }
+                Err(error) => {
+                    self.status = Some(format!("Script asset URI rejected: {error}"));
+                    return;
+                }
+            }
+        }
+
+        if changed {
+            let next = if updated.scripts.is_empty() {
+                None
+            } else {
+                match ScriptSet::new(updated.scripts) {
+                    Ok(scripts) => Some(scripts),
+                    Err(error) => {
+                        self.status = Some(format!("Script Set edit rejected: {error}"));
+                        return;
+                    }
+                }
+            };
+            self.status = Some(match self.update_script_set(entity, next) {
+                Ok(()) => "Lua Script Set component updated.".to_owned(),
                 Err(error) => error,
             });
         }
@@ -1441,6 +1637,27 @@ impl EditorApp {
                 changed |= ui
                     .checkbox(&mut collider.sensor_events, "Sensor events")
                     .changed();
+                ui.label("Collision filtering (64-bit hexadecimal masks)");
+                ui.horizontal(|ui| {
+                    ui.label("Category");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut collider.category_bits)
+                                .hexadecimal(16, false, true),
+                        )
+                        .on_hover_text("Bits identifying this collider for collision filtering")
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Mask");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut collider.mask_bits)
+                                .hexadecimal(16, false, true),
+                        )
+                        .on_hover_text("Category bits this collider is allowed to interact with")
+                        .changed();
+                });
                 if ui.button("Remove Collider").clicked() {
                     collider_update = Some(None);
                 } else if changed {
@@ -1584,6 +1801,21 @@ fn write_scene_document(
     Ok(destination)
 }
 
+fn move_script_reference(scripts: &mut ScriptSet, index: usize, move_up: bool) -> bool {
+    let destination = if move_up {
+        index.checked_sub(1)
+    } else {
+        index
+            .checked_add(1)
+            .filter(|next| *next < scripts.scripts.len())
+    };
+    let Some(destination) = destination.filter(|_| index < scripts.scripts.len()) else {
+        return false;
+    };
+    scripts.scripts.swap(index, destination);
+    true
+}
+
 fn register_scene_components(world: &mut World) -> Result<(), z_ideal_scene::WorldError> {
     world.register_component::<Transform>()?;
     world.register_component::<PerspectiveCamera>()?;
@@ -1717,7 +1949,7 @@ impl eframe::App for EditorApp {
                 ui.add_enabled(
                     self.play_session.is_some(),
                     egui::TextEdit::singleline(&mut self.script_source_path)
-                        .hint_text("assets/scripts/player.lua"),
+                        .hint_text("player.lua"),
                 );
                 if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Attach script")).clicked() {
                     self.attach_script_file();
@@ -1737,8 +1969,9 @@ impl eframe::App for EditorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        Collider, ColliderShape, EditorApp, GltfMeshInstance, RigidBody, ScriptBuildEvent,
-        ScriptBuildWorker, Transform, Vec3,
+        Collider, ColliderShape, EditorApp, GltfMeshInstance, GltfNodeName, RigidBody,
+        ScriptBuildEvent, ScriptBuildWorker, ScriptReference, ScriptSet, Transform, Vec3,
+        move_script_reference,
     };
     use std::{path::PathBuf, thread, time::Instant};
     use z_ideal_math::PerspectiveCamera;
@@ -1822,6 +2055,174 @@ mod tests {
             2,
             "redo restores the inspector component edit"
         );
+    }
+
+    #[test]
+    fn gltf_node_name_inspector_updates_and_removes_names_with_undo_redo() {
+        let mut app = EditorApp::new().expect("initialize editor app");
+        let entity = app.authoring_world.spawn().expect("spawn node");
+        app.authoring_world
+            .insert(
+                entity,
+                GltfNodeName {
+                    value: "Original".to_owned(),
+                },
+            )
+            .expect("insert node name");
+
+        app.update_gltf_node_name(
+            entity,
+            Some(GltfNodeName {
+                value: "Renamed node".to_owned(),
+            }),
+        )
+        .expect("rename node");
+        assert_eq!(
+            app.authoring_world
+                .get::<GltfNodeName>(entity)
+                .map(|name| name.value.as_str()),
+            Some("Renamed node")
+        );
+
+        let before_invalid_edit = app
+            .authoring_world
+            .to_scene_json()
+            .expect("serialize scene before invalid edit");
+        assert!(
+            app.update_gltf_node_name(
+                entity,
+                Some(GltfNodeName {
+                    value: format!("{}x", "a".repeat(1_024)),
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            app.update_gltf_node_name(
+                entity,
+                Some(GltfNodeName {
+                    value: "bad\nname".to_owned(),
+                })
+            )
+            .is_err()
+        );
+        assert_eq!(
+            app.authoring_world
+                .to_scene_json()
+                .expect("serialize scene after invalid edit"),
+            before_invalid_edit
+        );
+
+        app.undo_authoring_change();
+        app.authoring_world
+            .entities()
+            .into_iter()
+            .find(|candidate| {
+                app.authoring_world
+                    .get::<GltfNodeName>(*candidate)
+                    .is_some_and(|name| name.value == "Original")
+            })
+            .expect("undo restores original node name");
+        app.redo_authoring_change();
+        let renamed = app
+            .authoring_world
+            .entities()
+            .into_iter()
+            .find(|candidate| {
+                app.authoring_world
+                    .get::<GltfNodeName>(*candidate)
+                    .is_some_and(|name| name.value == "Renamed node")
+            })
+            .expect("redo restores renamed node");
+        app.update_gltf_node_name(renamed, None)
+            .expect("remove node name");
+        assert!(app.authoring_world.get::<GltfNodeName>(renamed).is_none());
+    }
+
+    #[test]
+    fn script_set_reordering_preserves_bounds_and_attachment_order() {
+        let mut scripts = ScriptSet::new(
+            ["a.lua", "b.lua", "c.lua"]
+                .into_iter()
+                .map(|uri| {
+                    ScriptReference::new(
+                        z_ideal_assets::AssetUri::new(uri).expect("valid script URI"),
+                    )
+                })
+                .collect(),
+        )
+        .expect("valid script set");
+        assert!(!move_script_reference(&mut scripts, 0, true));
+        assert!(!move_script_reference(&mut scripts, 2, false));
+        assert!(move_script_reference(&mut scripts, 2, true));
+        assert_eq!(
+            scripts
+                .scripts
+                .iter()
+                .map(|reference| reference.uri.as_str())
+                .collect::<Vec<_>>(),
+            ["a.lua", "c.lua", "b.lua"]
+        );
+        assert!(move_script_reference(&mut scripts, 1, false));
+        assert_eq!(
+            scripts
+                .scripts
+                .iter()
+                .map(|reference| reference.uri.as_str())
+                .collect::<Vec<_>>(),
+            ["a.lua", "b.lua", "c.lua"]
+        );
+    }
+
+    #[test]
+    fn script_set_inspector_updates_are_validated_and_undoable() {
+        let mut app = EditorApp::new().expect("initialize editor app");
+        app.create_entity();
+        let entity = app.selected_entity.expect("created entity");
+        let reference = ScriptReference::new(
+            z_ideal_assets::AssetUri::new("assets/scripts/player.lua").expect("valid asset URI"),
+        );
+        let scripts = ScriptSet::new(vec![reference.clone()]).expect("valid script set");
+        app.update_script_set(entity, Some(scripts.clone()))
+            .expect("add script reference");
+        assert_eq!(app.authoring_world.get::<ScriptSet>(entity), Some(&scripts));
+
+        let mut disabled = scripts.clone();
+        disabled.scripts[0].enabled = false;
+        app.update_script_set(entity, Some(disabled.clone()))
+            .expect("disable script reference");
+        assert_eq!(
+            app.authoring_world.get::<ScriptSet>(entity),
+            Some(&disabled)
+        );
+
+        app.undo_authoring_change();
+        let restored_entity = app.authoring_world.entities_with::<ScriptSet>()[0];
+        assert_eq!(
+            app.authoring_world.get::<ScriptSet>(restored_entity),
+            Some(&scripts),
+            "undo restores the enabled script reference"
+        );
+        app.redo_authoring_change();
+        let redone_entity = app.authoring_world.entities_with::<ScriptSet>()[0];
+        assert_eq!(
+            app.authoring_world.get::<ScriptSet>(redone_entity),
+            Some(&disabled),
+            "redo restores the disabled state"
+        );
+
+        app.update_script_set(redone_entity, None)
+            .expect("remove script set component");
+        assert!(app.authoring_world.entities_with::<ScriptSet>().is_empty());
+
+        let duplicate = ScriptSet {
+            scripts: vec![reference.clone(), reference],
+        };
+        assert!(
+            app.update_script_set(redone_entity, Some(duplicate))
+                .is_err()
+        );
+        assert!(app.authoring_world.entities_with::<ScriptSet>().is_empty());
     }
 
     #[test]
@@ -1965,9 +2366,26 @@ mod tests {
             Some(&collider),
             "invalid edits must not replace the last valid component"
         );
-        app.update_collider(entity, None)
+        let filtered = Collider {
+            category_bits: 0x0000_0000_0000_0004,
+            mask_bits: 0x0000_0000_0000_000C,
+            ..collider
+        };
+        app.update_collider(entity, Some(filtered))
+            .expect("collision filters are editable");
+        assert_eq!(app.authoring_world.get::<Collider>(entity), Some(&filtered));
+        app.undo_authoring_change();
+        let restored = app.authoring_world.entities_with::<Collider>()[0];
+        assert_eq!(
+            app.authoring_world.get::<Collider>(restored),
+            Some(&collider)
+        );
+        app.redo_authoring_change();
+        let redone = app.authoring_world.entities_with::<Collider>()[0];
+        assert_eq!(app.authoring_world.get::<Collider>(redone), Some(&filtered));
+        app.update_collider(redone, None)
             .expect("collider can be removed");
-        assert!(app.authoring_world.get::<Collider>(entity).is_none());
+        assert!(app.authoring_world.get::<Collider>(redone).is_none());
     }
 
     #[test]

@@ -18,6 +18,12 @@ pub enum PathSamplingError {
     /// The secondary ray direction or distance interval is invalid.
     #[error("secondary-ray direction or distance interval is invalid")]
     InvalidRay,
+    /// Host allocation for packed per-stage sample records failed.
+    #[error("path bounce sample buffer allocation failed")]
+    AllocationFailed,
+    /// GPU sample generation requires at least one fixed-index path.
+    #[error("path bounce sample generation requires a non-zero path count")]
+    EmptyPathSet,
 }
 
 /// A cosine-weighted direction in the hemisphere around a surface normal.
@@ -37,6 +43,153 @@ pub struct HemisphereSample {
 pub struct PathSampler {
     state: u64,
     increment: u64,
+}
+
+/// Fixed random-input packet consumed by one surface-scattering event.
+///
+/// The packet reserves independent values for environment NEE, emissive NEE,
+/// BSDF continuation, and Russian roulette. All ten values are consumed for
+/// every surface hit, including terminal hits and scenes without emitters, so
+/// later bounces do not shift when a lighting branch is disabled. Environment
+/// sampling uses all three values for HDR maps and the first two for a constant
+/// environment; emitter sampling uses all three; BSDF uses all three.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathBounceSamples {
+    /// Three values for environment importance sampling.
+    pub environment: [f32; 3],
+    /// Three values for emitter selection and area sampling.
+    pub emissive: [f32; 3],
+    /// Lobe selection and two directional coordinates for the BSDF.
+    pub bsdf: [f32; 3],
+    /// Independent roulette decision.
+    pub roulette: f32,
+}
+
+/// Four packed std430 `vec4` arrays derived from one packet per path.
+///
+/// Each vector has exactly sixteen bytes per path. These buffers are independent
+/// so the environment, emitter, secondary-bounce, and roulette descriptors can
+/// bind only the stage-specific random stream they consume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathBounceSampleBuffers {
+    /// Environment NEE random triplets, padded with zero in W.
+    pub environment: Vec<u8>,
+    /// Emissive NEE random triplets, padded with zero in W.
+    pub emissive: Vec<u8>,
+    /// BSDF random triplets, padded with zero in W.
+    pub bsdf: Vec<u8>,
+    /// Roulette random values in X, with YZW zeroed.
+    pub roulette: Vec<u8>,
+}
+
+/// Generates the fixed random packet for one bounce of every fixed-index path.
+///
+/// The stream derivation matches the CPU reference image sampler: each path uses
+/// `pixel_index * 0x9e37_79b9_7f4a_7c15 + sample_index` as its PCG seed and
+/// `pixel_index + 1` as its sequence. Earlier ten-value packets are skipped so
+/// bounce `n` receives exactly the values that `trace_path` consumes after its
+/// first `n` surface events. This keeps packet generation independent of GPU
+/// scheduling and deterministic across repeated renders.
+pub fn generate_path_bounce_samples(
+    path_count: u32,
+    sample_index: u32,
+    bounce_index: u32,
+) -> Result<Vec<PathBounceSamples>, PathSamplingError> {
+    if path_count == 0 {
+        return Err(PathSamplingError::EmptyPathSet);
+    }
+    let capacity = usize::try_from(path_count).map_err(|_| PathSamplingError::AllocationFailed)?;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(capacity)
+        .map_err(|_| PathSamplingError::AllocationFailed)?;
+    for pixel_index in 0..u64::from(path_count) {
+        let seed = pixel_index
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(u64::from(sample_index));
+        let mut sampler = PathSampler::new(seed, pixel_index.wrapping_add(1));
+        for _ in 0..bounce_index {
+            let _ = sampler.next_bounce_samples();
+        }
+        samples.push(sampler.next_bounce_samples());
+    }
+    Ok(samples)
+}
+
+/// Packs fixed per-path packets into the four stage-specific std430 input arrays.
+///
+/// The output ordering matches `PathBounceSamples` and the existing compute
+/// shader ABIs: each array contains one 16-byte vec4 per input path. Publicly
+/// constructed packets are validated before any output is returned.
+pub fn encode_path_bounce_sample_buffers(
+    samples: &[PathBounceSamples],
+) -> Result<PathBounceSampleBuffers, PathSamplingError> {
+    let byte_count = samples
+        .len()
+        .checked_mul(16)
+        .ok_or(PathSamplingError::AllocationFailed)?;
+    let mut buffers = PathBounceSampleBuffers {
+        environment: Vec::new(),
+        emissive: Vec::new(),
+        bsdf: Vec::new(),
+        roulette: Vec::new(),
+    };
+    for buffer in [
+        &mut buffers.environment,
+        &mut buffers.emissive,
+        &mut buffers.bsdf,
+        &mut buffers.roulette,
+    ] {
+        buffer
+            .try_reserve_exact(byte_count)
+            .map_err(|_| PathSamplingError::AllocationFailed)?;
+    }
+    for sample in samples {
+        let values = [
+            sample.environment,
+            sample.emissive,
+            sample.bsdf,
+            [sample.roulette, 0.0, 0.0],
+        ];
+        if values
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite() || !(0.0..1.0).contains(value))
+        {
+            return Err(PathSamplingError::InvalidSample);
+        }
+        for (buffer, triplet) in [
+            &mut buffers.environment,
+            &mut buffers.emissive,
+            &mut buffers.bsdf,
+            &mut buffers.roulette,
+        ]
+        .into_iter()
+        .zip(values)
+        {
+            for value in [triplet[0], triplet[1], triplet[2], 0.0] {
+                buffer.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+    }
+    Ok(buffers)
+}
+
+impl PathSampler {
+    /// Reserves the fixed ten-value random packet for one surface event.
+    ///
+    /// This stable schedule is shared by the CPU reference and GPU stage input
+    /// generation. Conditional stages may ignore their reserved values but must
+    /// not consume values from another stage's slot.
+    #[must_use]
+    pub fn next_bounce_samples(&mut self) -> PathBounceSamples {
+        PathBounceSamples {
+            environment: [self.next_f32(), self.next_f32(), self.next_f32()],
+            emissive: [self.next_f32(), self.next_f32(), self.next_f32()],
+            bsdf: [self.next_f32(), self.next_f32(), self.next_f32()],
+            roulette: self.next_f32(),
+        }
+    }
 }
 
 impl PathSampler {
@@ -274,6 +427,68 @@ mod tests {
     }
 
     #[test]
+    fn bounce_packet_reserves_ten_values_in_a_stable_stage_order() {
+        let mut packet_sampler = PathSampler::new(0xfeed_beef, 23);
+        let mut reference_sampler = PathSampler::new(0xfeed_beef, 23);
+        let packet = packet_sampler.next_bounce_samples();
+        let expected = [
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+            reference_sampler.next_f32(),
+        ];
+        assert_eq!(packet.environment, expected[0..3]);
+        assert_eq!(packet.emissive, expected[3..6]);
+        assert_eq!(packet.bsdf, expected[6..9]);
+        assert_eq!(packet.roulette, expected[9]);
+        assert_eq!(packet_sampler.next_u32(), reference_sampler.next_u32());
+    }
+
+    #[test]
+    fn bounce_packet_encoder_packs_independent_std430_stage_buffers() {
+        let packet = PathBounceSamples {
+            environment: [0.1, 0.2, 0.3],
+            emissive: [0.4, 0.5, 0.6],
+            bsdf: [0.7, 0.8, 0.9],
+            roulette: 0.25,
+        };
+        let buffers = encode_path_bounce_sample_buffers(&[packet]).expect("valid packet");
+        let decode = |bytes: &[u8]| -> [f32; 4] {
+            std::array::from_fn(|index| {
+                f32::from_ne_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+            })
+        };
+        assert_eq!(buffers.environment.len(), 16);
+        assert_eq!(buffers.emissive.len(), 16);
+        assert_eq!(buffers.bsdf.len(), 16);
+        assert_eq!(buffers.roulette.len(), 16);
+        assert_eq!(decode(&buffers.environment), [0.1, 0.2, 0.3, 0.0]);
+        assert_eq!(decode(&buffers.emissive), [0.4, 0.5, 0.6, 0.0]);
+        assert_eq!(decode(&buffers.bsdf), [0.7, 0.8, 0.9, 0.0]);
+        assert_eq!(decode(&buffers.roulette), [0.25, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn bounce_packet_encoder_rejects_invalid_public_packet_values() {
+        let packet = PathBounceSamples {
+            environment: [0.1, 0.2, 1.0],
+            emissive: [0.4, 0.5, 0.6],
+            bsdf: [0.7, 0.8, 0.9],
+            roulette: 0.25,
+        };
+        assert_eq!(
+            encode_path_bounce_sample_buffers(&[packet]),
+            Err(PathSamplingError::InvalidSample)
+        );
+    }
+
+    #[test]
     fn sampler_is_reproducible_and_streams_are_distinct() {
         let mut first = PathSampler::new(42, 7);
         let mut second = PathSampler::new(42, 7);
@@ -318,5 +533,40 @@ mod tests {
             sample_cosine_weighted_hemisphere([0.0, 0.0, 1.0], [f32::NAN, 0.5]),
             Err(PathSamplingError::InvalidSample)
         );
+    }
+}
+
+#[cfg(test)]
+mod generated_bounce_sample_tests {
+    use super::{PathSampler, generate_path_bounce_samples};
+
+    #[test]
+    fn generated_packets_match_cpu_reference_stream_at_each_bounce() {
+        let path_count = 7;
+        let sample_index = 13;
+        for bounce_index in 0..5 {
+            let generated = generate_path_bounce_samples(path_count, sample_index, bounce_index)
+                .expect("generate one packet per path");
+            assert_eq!(generated.len(), path_count as usize);
+            for (pixel_index, packet) in generated.iter().enumerate() {
+                let pixel_index = pixel_index as u64;
+                let seed = pixel_index
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add(u64::from(sample_index));
+                let mut reference = PathSampler::new(seed, pixel_index.wrapping_add(1));
+                for _ in 0..bounce_index {
+                    let _ = reference.next_bounce_samples();
+                }
+                assert_eq!(*packet, reference.next_bounce_samples());
+            }
+        }
+    }
+
+    #[test]
+    fn generated_packets_are_repeatable_and_reject_empty_queues() {
+        let first = generate_path_bounce_samples(3, 9, 2).expect("generate packets");
+        let second = generate_path_bounce_samples(3, 9, 2).expect("repeat packets");
+        assert_eq!(first, second);
+        assert!(generate_path_bounce_samples(0, 9, 2).is_err());
     }
 }

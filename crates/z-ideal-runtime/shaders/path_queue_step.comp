@@ -1,0 +1,110 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Ray { vec4 origin_min; vec4 direction_max; };
+struct SecondaryRay { Ray ray; vec4 throughput; uvec4 metadata; };
+
+layout(set = 0, binding = 0, std430) readonly buffer SecondaryRays { SecondaryRay values[]; } secondary_rays;
+layout(set = 0, binding = 1, std430) readonly buffer CurrentThroughput { vec4 values[]; } current_throughput;
+layout(set = 0, binding = 2, std430) readonly buffer BounceRadiance { vec4 values[]; } bounce_radiance;
+layout(set = 0, binding = 3, std430) readonly buffer CurrentRadiance { vec4 values[]; } current_radiance;
+layout(set = 0, binding = 4, std430) writeonly buffer NextRays { Ray values[]; } next_rays;
+layout(set = 0, binding = 5, std430) writeonly buffer NextThroughput { vec4 values[]; } next_throughput;
+layout(set = 0, binding = 6, std430) writeonly buffer NextRadiance { vec4 values[]; } next_radiance;
+
+layout(push_constant) uniform Parameters {
+    uint ray_count;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+} parameters;
+
+bool finite_nonnegative(vec3 value) {
+    return all(not(isnan(value))) && all(not(isinf(value)))
+        && all(greaterThanEqual(value, vec3(0.0)));
+}
+
+void fail_record(uint index) {
+    Ray empty_ray;
+    empty_ray.origin_min = vec4(0.0);
+    empty_ray.direction_max = vec4(0.0);
+    next_rays.values[index] = empty_ray;
+    next_throughput.values[index] = vec4(0.0, 0.0, 0.0, -1.0);
+    next_radiance.values[index] = vec4(0.0, 0.0, 0.0, -1.0);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= parameters.ray_count) return;
+    if (parameters.ray_count == 0u || parameters.reserved0 != 0u
+        || parameters.reserved1 != 0u || parameters.reserved2 != 0u) {
+        fail_record(index);
+        return;
+    }
+
+    vec4 throughput = current_throughput.values[index];
+    vec4 contribution = bounce_radiance.values[index];
+    vec4 accumulated = current_radiance.values[index];
+    SecondaryRay continuation = secondary_rays.values[index];
+
+    bool state_valid = finite_nonnegative(throughput.rgb) && throughput.a == 0.0
+        && finite_nonnegative(accumulated.rgb) && accumulated.a == 0.0;
+    bool contribution_valid = finite_nonnegative(contribution.rgb)
+        && !isnan(contribution.a) && !isinf(contribution.a)
+        && (contribution.a == 0.0 || contribution.a == 1.0);
+    bool continuation_metadata_valid = continuation.metadata.x <= 1u
+        && all(equal(continuation.metadata.yzw, uvec3(0u)));
+    bool continuation_valid = continuation.metadata.x == 1u
+        && finite_nonnegative(continuation.throughput.rgb)
+        && continuation.throughput.a == 0.0
+        && all(not(isnan(continuation.ray.origin_min)))
+        && all(not(isinf(continuation.ray.origin_min)))
+        && all(not(isnan(continuation.ray.direction_max)))
+        && all(not(isinf(continuation.ray.direction_max)))
+        && abs(dot(continuation.ray.direction_max.xyz, continuation.ray.direction_max.xyz) - 1.0) <= 1.0e-3
+        && continuation.ray.origin_min.w >= 0.0
+        && continuation.ray.direction_max.w > continuation.ray.origin_min.w;
+    bool inactive_record_valid = continuation.metadata.x == 1u || (
+        all(equal(continuation.throughput, vec4(0.0)))
+        && all(equal(continuation.ray.origin_min, vec4(0.0)))
+        && all(equal(continuation.ray.direction_max, vec4(0.0)))
+    );
+
+    if (!state_valid || !contribution_valid || !continuation_metadata_valid
+        || !inactive_record_valid
+        || (continuation.metadata.x == 1u && !continuation_valid)) {
+        fail_record(index);
+        return;
+    }
+
+    vec3 next_sum = accumulated.rgb + throughput.rgb * contribution.rgb;
+    if (!finite_nonnegative(next_sum)) {
+        fail_record(index);
+        return;
+    }
+
+    Ray next_ray;
+    vec4 next_weight;
+    if (continuation_valid) {
+        vec3 weight = throughput.rgb * continuation.throughput.rgb;
+        if (!finite_nonnegative(weight)) {
+            fail_record(index);
+            return;
+        }
+        next_ray = continuation.ray;
+        next_weight = vec4(weight, 0.0);
+    } else {
+        // Keep inactive fixed-index slots as a valid sentinel ray. Later planned
+        // bounce stages still dispatch every slot; a zero direction would make
+        // their ray validation fail even though zero throughput suppresses all
+        // radiance. This finite ray is harmless and keeps those stages well-formed.
+        next_ray.origin_min = vec4(0.0, 0.0, 0.0, 0.0);
+        next_ray.direction_max = vec4(0.0, 0.0, 1.0, 1.0);
+        next_weight = vec4(0.0);
+    }
+
+    next_rays.values[index] = next_ray;
+    next_throughput.values[index] = next_weight;
+    next_radiance.values[index] = vec4(next_sum, 0.0);
+}

@@ -230,6 +230,7 @@ mod tests {
             }],
             vertex_inputs: vec![],
             push_constant_size: Some(32),
+            local_workgroup_size: None,
         };
         let layouts = [&layout];
         let ranges = [
@@ -269,6 +270,7 @@ mod tests {
             }],
             vertex_inputs: vec![],
             push_constant_size: None,
+            local_workgroup_size: None,
         };
         assert!(matches!(
             validate_shader_interface(&reflection, &[&layout], &[]),

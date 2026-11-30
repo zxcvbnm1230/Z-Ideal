@@ -1,0 +1,91 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+struct Ray { vec4 origin_min; vec4 direction_max; };
+layout(set = 0, binding = 0, std430) readonly buffer InputRays { Ray values[]; } input_rays;
+layout(set = 0, binding = 1, std430) readonly buffer InputThroughput { vec4 values[]; } input_throughput;
+layout(set = 0, binding = 2, std430) readonly buffer RandomSamples { vec4 values[]; } random_samples;
+layout(set = 0, binding = 3, std430) writeonly buffer OutputRays { Ray values[]; } output_rays;
+layout(set = 0, binding = 4, std430) writeonly buffer OutputThroughput { vec4 values[]; } output_throughput;
+layout(set = 0, binding = 5, std430) readonly buffer InputRadiance { vec4 values[]; } input_radiance;
+layout(set = 0, binding = 6, std430) writeonly buffer OutputRadiance { vec4 values[]; } output_radiance;
+layout(push_constant) uniform Parameters { uint ray_count; uint reserved0; uint reserved1; uint reserved2; } parameters;
+
+bool finite_vec3(vec3 value) {
+    return all(not(isnan(value))) && all(not(isinf(value)));
+}
+void fail_record(uint index) {
+    Ray empty_ray;
+    empty_ray.origin_min = vec4(0.0);
+    empty_ray.direction_max = vec4(0.0);
+    output_rays.values[index] = empty_ray;
+    output_throughput.values[index] = vec4(0.0, 0.0, 0.0, -1.0);
+    output_radiance.values[index] = vec4(0.0, 0.0, 0.0, -1.0);
+}
+void write_inactive(uint index) {
+    // Planned stages dispatch every fixed-index slot, including terminated
+    // paths. Preserve a valid finite sentinel ray so later stages can validate
+    // their inputs while zero throughput guarantees no radiance contribution.
+    Ray inactive_ray;
+    inactive_ray.origin_min = vec4(0.0);
+    inactive_ray.direction_max = vec4(0.0, 0.0, 1.0, 1.0);
+    output_rays.values[index] = inactive_ray;
+    output_throughput.values[index] = vec4(0.0);
+    output_radiance.values[index] = input_radiance.values[index];
+}
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= parameters.ray_count) return;
+    if (parameters.ray_count == 0u || parameters.reserved0 != 0u
+        || parameters.reserved1 != 0u || parameters.reserved2 != 0u) {
+        fail_record(index);
+        return;
+    }
+    Ray ray = input_rays.values[index];
+    vec4 throughput = input_throughput.values[index];
+    vec4 random_value = random_samples.values[index];
+    vec4 accumulated_radiance = input_radiance.values[index];
+    if (!finite_vec3(accumulated_radiance.rgb)
+        || any(lessThan(accumulated_radiance.rgb, vec3(0.0)))
+        || accumulated_radiance.a != 0.0
+        || !finite_vec3(throughput.rgb) || any(lessThan(throughput.rgb, vec3(0.0)))
+        || throughput.a != 0.0
+        || any(isnan(ray.origin_min)) || any(isinf(ray.origin_min))
+        || any(isnan(ray.direction_max)) || any(isinf(ray.direction_max))
+        || any(isnan(random_value)) || any(isinf(random_value))
+        || random_value.x < 0.0 || random_value.x >= 1.0
+        || any(notEqual(random_value.yzw, vec3(0.0)))) {
+        fail_record(index);
+        return;
+    }
+    if (all(equal(throughput.rgb, vec3(0.0)))) {
+        bool inactive_sentinel = all(equal(ray.origin_min, vec4(0.0)))
+            && all(equal(ray.direction_max, vec4(0.0, 0.0, 1.0, 1.0)));
+        if (!inactive_sentinel) {
+            fail_record(index);
+            return;
+        }
+        output_radiance.values[index] = accumulated_radiance;
+        write_inactive(index);
+        return;
+    }
+    float direction_length2 = dot(ray.direction_max.xyz, ray.direction_max.xyz);
+    if (!(direction_length2 > 0.0) || abs(direction_length2 - 1.0) > 1.0e-3
+        || ray.origin_min.w < 0.0 || !(ray.direction_max.w > ray.origin_min.w)) {
+        fail_record(index);
+        return;
+    }
+    float survival_probability = clamp(max(max(throughput.r, throughput.g), throughput.b), 0.05, 0.95);
+    if (random_value.x >= survival_probability) {
+        write_inactive(index);
+        return;
+    }
+    vec3 reweighted = throughput.rgb / survival_probability;
+    if (!finite_vec3(reweighted) || any(lessThan(reweighted, vec3(0.0)))) {
+        fail_record(index);
+        return;
+    }
+    output_rays.values[index] = ray;
+    output_throughput.values[index] = vec4(reweighted, 0.0);
+    output_radiance.values[index] = accumulated_radiance;
+}

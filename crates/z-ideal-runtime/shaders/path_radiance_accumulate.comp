@@ -1,0 +1,65 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BounceRadiance { vec4 values[]; } bounce_radiance;
+layout(set = 0, binding = 1, std430) readonly buffer EmissiveRadiance { vec4 values[]; } emissive_radiance;
+layout(set = 0, binding = 2, std430) readonly buffer EnvironmentContributions { vec4 values[]; } environment_contributions;
+layout(set = 0, binding = 3, std430) readonly buffer EmissiveContributions { vec4 values[]; } emissive_contributions;
+layout(set = 0, binding = 4, std430) readonly buffer CurrentThroughput { vec4 values[]; } current_throughput;
+layout(set = 0, binding = 5, std430) buffer CurrentRadiance { vec4 values[]; } current_radiance;
+
+layout(push_constant) uniform Parameters {
+    uint path_count;
+    uint include_bounce_radiance;
+    uint reserved0;
+    uint reserved1;
+} parameters;
+
+bool valid_record(vec4 value, bool allow_empty_alpha) {
+    return all(not(isnan(value))) && all(not(isinf(value)))
+        && all(greaterThanEqual(value.rgb, vec3(0.0)))
+        && (value.a == 1.0 || (allow_empty_alpha && value.a == 0.0));
+}
+
+void fail_record(uint index) {
+    current_radiance.values[index] = vec4(0.0, 0.0, 0.0, -1.0);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= parameters.path_count) return;
+    if (parameters.path_count == 0u || parameters.include_bounce_radiance > 1u
+        || parameters.reserved0 != 0u || parameters.reserved1 != 0u) {
+        fail_record(index);
+        return;
+    }
+
+    vec4 accumulated = current_radiance.values[index];
+    vec4 throughput = current_throughput.values[index];
+    vec4 emissive = emissive_radiance.values[index];
+    vec4 environment_nee = environment_contributions.values[index];
+    vec4 emissive_nee = emissive_contributions.values[index];
+    if (!valid_record(accumulated, true) || !valid_record(throughput, true)
+        || throughput.a != 0.0 || !valid_record(emissive, true)
+        || !valid_record(environment_nee, true) || !valid_record(emissive_nee, true)) {
+        fail_record(index);
+        return;
+    }
+
+    vec3 contribution = throughput.rgb * (emissive.rgb + environment_nee.rgb + emissive_nee.rgb);
+    if (parameters.include_bounce_radiance == 1u) {
+        vec4 bounce = bounce_radiance.values[index];
+        if (!valid_record(bounce, true)) {
+            fail_record(index);
+            return;
+        }
+        contribution += throughput.rgb * bounce.rgb;
+    }
+    vec3 result = accumulated.rgb + contribution;
+    if (any(isnan(result)) || any(isinf(result)) || any(lessThan(result, vec3(0.0)))) {
+        fail_record(index);
+        return;
+    }
+    current_radiance.values[index] = vec4(result, 0.0);
+}

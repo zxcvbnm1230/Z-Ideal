@@ -1,0 +1,77 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Accumulation {
+    vec4 radiance_sum;
+    uvec4 metadata; // x = sample count, y = error flags, z/w reserved
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Samples { vec4 samples[]; };
+layout(set = 0, binding = 1, std430) buffer Accumulations { Accumulation accumulations[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Resolved { vec4 resolved[]; };
+
+layout(push_constant) uniform Parameters {
+    uint pixel_count;
+    uint reset_accumulation;
+    uint reserved0;
+    uint reserved1;
+} parameters;
+
+bool finite_nonnegative(vec3 value) {
+    return all(not(isnan(value))) && all(not(isinf(value))) && all(greaterThanEqual(value, vec3(0.0)));
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= parameters.pixel_count) return;
+    if (parameters.pixel_count == 0u || parameters.reset_accumulation > 1u
+        || parameters.reserved0 != 0u || parameters.reserved1 != 0u) {
+        Accumulation invalid_state;
+        invalid_state.radiance_sum = vec4(0.0);
+        invalid_state.metadata = uvec4(0u);
+        invalid_state.metadata.y = 1u;
+        accumulations[index] = invalid_state;
+        resolved[index] = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+
+    Accumulation state;
+    if (parameters.reset_accumulation == 1u) {
+        state.radiance_sum = vec4(0.0);
+        state.metadata = uvec4(0u);
+    } else {
+        state = accumulations[index];
+    }
+
+    vec4 sample_value = samples[index];
+    bool state_valid = state.metadata.y == 0u
+        && state.metadata.z == 0u
+        && state.metadata.w == 0u
+        && state.radiance_sum.w == 0.0
+        && finite_nonnegative(state.radiance_sum.rgb)
+        && (state.metadata.x != 0u || all(equal(state.radiance_sum.rgb, vec3(0.0))));
+    bool sample_valid = finite_nonnegative(sample_value.rgb)
+        && !isnan(sample_value.a) && !isinf(sample_value.a)
+        && sample_value.a >= 0.0 && sample_value.a <= 1.0;
+
+    if (!state_valid || !sample_valid || state.metadata.x == 0xffffffffu) {
+        state.metadata.y = 1u;
+        accumulations[index] = state;
+        resolved[index] = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+
+    vec3 next_sum = state.radiance_sum.rgb + sample_value.rgb;
+    if (!finite_nonnegative(next_sum)) {
+        state.metadata.y = 1u;
+        accumulations[index] = state;
+        resolved[index] = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+
+    state.radiance_sum = vec4(next_sum, 0.0);
+    state.metadata.x += 1u;
+    accumulations[index] = state;
+    resolved[index] = vec4(next_sum / float(state.metadata.x), 1.0);
+}

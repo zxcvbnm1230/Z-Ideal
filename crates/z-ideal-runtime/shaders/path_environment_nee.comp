@@ -1,0 +1,144 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+struct Triangle { vec4 a; vec4 b; vec4 c; };
+struct Ray { vec4 origin_min; vec4 direction_max; };
+struct Hit { vec4 result; uvec4 metadata; };
+struct Material { vec4 base_metallic; vec4 emissive_roughness; };
+struct BvhNode { vec4 bounds_min; vec4 bounds_max; uvec4 metadata; };
+struct EnvironmentSample { vec4 direction; vec4 radiance; vec4 pdf; };
+layout(set=0,binding=0,std430) readonly buffer Triangles { Triangle values[]; } triangles;
+layout(set=0,binding=1,std430) readonly buffer Rays { Ray values[]; } rays;
+layout(set=0,binding=2,std430) readonly buffer Hits { Hit values[]; } hits;
+layout(set=0,binding=3,std430) readonly buffer Materials { Material values[]; } materials;
+layout(set=0,binding=4,std430) readonly buffer Nodes { BvhNode values[]; } nodes;
+layout(set=0,binding=5,std430) readonly buffer PrimitiveIndices { uint values[]; } primitive_indices;
+layout(set=0,binding=6,std430) readonly buffer EnvironmentSamples { EnvironmentSample values[]; } environment_samples;
+layout(set=0,binding=7,std430) writeonly buffer Contributions { vec4 values[]; } contributions;
+layout(push_constant) uniform Parameters { uint ray_count; uint triangle_count; uint node_count; uint primitive_count; } parameters;
+const float PI = 3.14159265358979323846;
+const float MIN_ROUGHNESS = 0.045;
+
+float ggx_distribution(float n_dot_h, float alpha) {
+    float alpha2 = alpha * alpha;
+    float denominator = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;
+    return alpha2 / max(PI * denominator * denominator, 1.0e-12);
+}
+float smith_ggx_g1(float n_dot_direction, float alpha) {
+    if (n_dot_direction <= 0.0) return 0.0;
+    float alpha2 = alpha * alpha;
+    float cosine2 = n_dot_direction * n_dot_direction;
+    return (2.0 * n_dot_direction) / max(n_dot_direction + sqrt(alpha2 + (1.0-alpha2)*cosine2), 1.0e-7);
+}
+vec3 fresnel_schlick(vec3 f0, float cosine) {
+    return f0 + (vec3(1.0)-f0)*pow(clamp(1.0-cosine,0.0,1.0),5.0);
+}
+float specular_probability(float metallic) { return clamp(0.25 + 0.5 * metallic, 0.05, 0.95); }
+float ggx_reflection_pdf(vec3 n, vec3 v, vec3 l, float roughness) {
+    vec3 sum = v+l;
+    if (dot(sum,sum) <= 1.0e-20) return 0.0;
+    vec3 h = normalize(sum);
+    float n_dot_h=max(dot(n,h),0.0), v_dot_h=abs(dot(v,h));
+    if (n_dot_h<=0.0 || v_dot_h<=1.0e-7) return 0.0;
+    float alpha=pow(max(roughness,MIN_ROUGHNESS),2.0);
+    return ggx_distribution(n_dot_h,alpha)*n_dot_h/(4.0*v_dot_h);
+}
+vec4 evaluate_bsdf(vec3 n, vec3 v, vec3 l, Material m) {
+    float metallic=m.base_metallic.w, roughness=m.emissive_roughness.w;
+    float n_dot_v=max(dot(n,v),0.0), n_dot_l=max(dot(n,l),0.0);
+    float p_spec=specular_probability(metallic);
+    if (n_dot_v<=0.0) return vec4(0.0);
+    if (n_dot_l<=0.0) return vec4(0.0,0.0,0.0,p_spec*ggx_reflection_pdf(n,v,l,roughness));
+    vec3 sum=v+l;
+    if (dot(sum,sum)<=1.0e-20) return vec4(0.0);
+    vec3 h=normalize(sum);
+    float n_dot_h=max(dot(n,h),0.0), v_dot_h=max(dot(v,h),0.0);
+    if (n_dot_h<=0.0 || v_dot_h<=0.0) return vec4(0.0);
+    float alpha=pow(max(roughness,MIN_ROUGHNESS),2.0);
+    float d=ggx_distribution(n_dot_h,alpha);
+    float g=smith_ggx_g1(n_dot_v,alpha)*smith_ggx_g1(n_dot_l,alpha);
+    vec3 base=max(m.base_metallic.rgb,vec3(0.0));
+    vec3 f0=mix(vec3(0.04),base,metallic);
+    vec3 f=fresnel_schlick(f0,v_dot_h);
+    vec3 specular=f*(d*g/max(4.0*n_dot_v*n_dot_l,1.0e-7));
+    vec3 diffuse=(vec3(1.0)-f)*base*((1.0-metallic)/PI);
+    float pdf=(1.0-p_spec)*(n_dot_l/PI)+p_spec*ggx_reflection_pdf(n,v,l,roughness);
+    return vec4(diffuse+specular,pdf);
+}
+bool intersect_bounds(vec3 o, vec3 d, float t_min, BvhNode node) {
+    float near_d=t_min, far_d=3.4028230e38;
+    for(int axis=0;axis<3;++axis) {
+        if(abs(d[axis])<=1.17549435e-38) { if(o[axis]<node.bounds_min[axis]||o[axis]>node.bounds_max[axis]) return false; }
+        else { float a=(node.bounds_min[axis]-o[axis])/d[axis], b=(node.bounds_max[axis]-o[axis])/d[axis]; near_d=max(near_d,min(a,b)); far_d=min(far_d,max(a,b)); if(far_d<near_d)return false; }
+    }
+    return far_d>=near_d;
+}
+bool occluded_triangle(vec3 o, vec3 d, Triangle tri, float t_min) {
+    vec3 e1=tri.b.xyz-tri.a.xyz,e2=tri.c.xyz-tri.a.xyz,p=cross(d,e2);
+    float det=dot(e1,p); if(abs(det)<=1.0e-8)return false;
+    float inv=1.0/det; vec3 t=o-tri.a.xyz; float u=dot(t,p)*inv;
+    if(u<0.0||u>1.0)return false; vec3 q=cross(t,e1); float v=dot(d,q)*inv;
+    if(v<0.0||u+v>1.0)return false; float distance=dot(e2,q)*inv;
+    return distance>=t_min && distance<3.4028230e38;
+}
+bool is_occluded(vec3 origin, vec3 direction, float epsilon) {
+    if(parameters.node_count==0u)return false;
+    uint stack[64]; uint stack_size=1u; stack[0]=0u;
+    while(stack_size>0u) {
+        uint node_index=stack[--stack_size]; if(node_index>=parameters.node_count)continue;
+        BvhNode node=nodes.values[node_index];
+        if(!intersect_bounds(origin,direction,epsilon,node))continue;
+        if(node.metadata.w>0u) {
+            for(uint i=0u;i<node.metadata.w;++i) {
+                uint primitive=primitive_indices.values[node.metadata.z+i];
+                if(primitive>=parameters.triangle_count||primitive>=parameters.primitive_count)continue;
+                if(occluded_triangle(origin,direction,triangles.values[primitive],epsilon))return true;
+            }
+        } else if(stack_size+2u<=64u) { stack[stack_size++]=node.metadata.y; stack[stack_size++]=node.metadata.x; }
+    }
+    return false;
+}
+void invalid(uint i) { contributions.values[i]=vec4(0.0,0.0,0.0,-1.0); }
+void main() {
+    uint i=gl_GlobalInvocationID.x; if(i>=parameters.ray_count)return;
+    Hit hit=hits.values[i];
+    if(hit.metadata.y==0u) { contributions.values[i]=vec4(0.0); return; }
+    if(hit.metadata.x>=parameters.triangle_count) { invalid(i); return; }
+    Ray ray=rays.values[i]; Triangle tri=triangles.values[hit.metadata.x]; Material material=materials.values[hit.metadata.x];
+    EnvironmentSample env_sample=environment_samples.values[i];
+    if(any(isnan(ray.origin_min))||any(isinf(ray.origin_min))||any(isnan(ray.direction_max))||any(isinf(ray.direction_max))
+       || any(isnan(hit.result))||any(isinf(hit.result))||any(isnan(env_sample.direction))||any(isinf(env_sample.direction))
+       || any(isnan(env_sample.radiance))||any(isinf(env_sample.radiance))||any(isnan(env_sample.pdf))||any(isinf(env_sample.pdf))
+       || any(lessThan(env_sample.radiance.rgb,vec3(0.0)))||!(env_sample.pdf.x>0.0)
+       || abs(dot(env_sample.direction.xyz,env_sample.direction.xyz)-1.0)>1.0e-3
+       || abs(dot(ray.direction_max.xyz,ray.direction_max.xyz)-1.0)>1.0e-3
+       || hit.result.x<ray.origin_min.w||hit.result.x>ray.direction_max.w
+       || hit.result.y<0.0||hit.result.z<0.0||hit.result.y+hit.result.z>1.00001
+       || any(isnan(material.base_metallic))||any(isinf(material.base_metallic))||any(isnan(material.emissive_roughness))||any(isinf(material.emissive_roughness))
+       || any(lessThan(material.base_metallic.rgb,vec3(0.0)))||any(lessThan(material.emissive_roughness.rgb,vec3(0.0)))
+       || material.base_metallic.w<0.0||material.base_metallic.w>1.0||material.emissive_roughness.w<0.0||material.emissive_roughness.w>1.0) { invalid(i); return; }
+    vec3 cross_value=cross(tri.b.xyz-tri.a.xyz,tri.c.xyz-tri.a.xyz);
+    float normal_length2=dot(cross_value,cross_value);
+    if(!(normal_length2>1.0e-20)||any(isnan(cross_value))||any(isinf(cross_value))) { invalid(i); return; }
+    vec3 geometric_normal=cross_value*inversesqrt(normal_length2);
+    vec3 view=-normalize(ray.direction_max.xyz);
+    vec3 normal=dot(geometric_normal,view)>=0.0?geometric_normal:-geometric_normal;
+    vec3 light=normalize(env_sample.direction.xyz);
+    float n_dot_l=max(dot(normal,light),0.0);
+    if(!(n_dot_l>0.0)) { contributions.values[i]=vec4(0.0,0.0,0.0,1.0); return; }
+    vec4 evaluation=evaluate_bsdf(normal,view,light,material);
+    float p_env=env_sample.pdf.x, p_bsdf=evaluation.w;
+    float denominator=p_env+p_bsdf;
+    if(!(denominator>0.0)||isnan(denominator)||isinf(denominator)||!(evaluation.w>=0.0)) { invalid(i); return; }
+    float mis_weight=p_env/denominator; // Balance heuristic for one environment sample.
+    vec3 position=ray.origin_min.xyz+ray.direction_max.xyz*hit.result.x;
+    float edge_scale=max(max(length(tri.b.xyz-tri.a.xyz),length(tri.c.xyz-tri.a.xyz)),length(tri.c.xyz-tri.b.xyz));
+    float coordinate_scale=max(max(max(abs(position.x),abs(position.y)),abs(position.z)),1.0);
+    float epsilon=max(max(coordinate_scale*1.0e-5,edge_scale*1.0e-5),1.0e-6);
+    vec3 offset_normal=dot(geometric_normal,light)>=0.0?geometric_normal:-geometric_normal;
+    vec3 origin=position+offset_normal*epsilon;
+    if(is_occluded(origin,light,epsilon)) { contributions.values[i]=vec4(0.0,0.0,0.0,1.0); return; }
+    vec3 result=env_sample.radiance.rgb*evaluation.rgb*(n_dot_l*mis_weight/p_env);
+    if(any(isnan(result))||any(isinf(result))||any(lessThan(result,vec3(0.0)))) { invalid(i); return; }
+    contributions.values[i]=vec4(result,1.0);
+}

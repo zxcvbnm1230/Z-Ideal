@@ -82,8 +82,14 @@ World. Imported CPU asset data is retained in an editor-owned cache keyed by
 project-relative `AssetUri`. The hierarchy supports nested parent/child
 display, selection, creation, deletion, reparenting, and detaching entities to
 the root. The inspector edits Transform translation/scale, Perspective Camera
-projection parameters, and validated RigidBody and primitive Collider settings,
-including component creation and removal. Camera projection edits are
+projection parameters, validated RigidBody and primitive Collider settings,
+glTF node names and read-only source mesh metadata, and ordered Lua Script Set references. Script references use the same package-relative
+AssetUri namespace as the Lua cooker (relative to `assets/scripts/` in the graphical
+editor), can be moved within attachment order, individually
+enabled/disabled, and removed; the
+runtime ScriptSet component enforces unique references and its per-entity
+reference limit. These changes use the same bounded scene-history path as other
+inspector edits. Camera projection edits are
 reconstructed through the validated camera constructor; invalid component edits
 leave the last valid value intact. The hierarchy exposes earlier/later controls
 for reordering both root entities and children without changing their parent.
@@ -92,15 +98,18 @@ serialization; when a parent is deleted, its children are promoted to the root
 in their existing sibling order.
 
 The editor now provides bounded scene undo/redo for entity creation/deletion,
-reparenting, sibling reordering, Transform edits, and the existing camera,
-RigidBody, and Collider inspector edits. SceneHistory stores versioned scene
+reparenting, sibling reordering, Transform edits, and camera, RigidBody,
+Collider (including 64-bit hexadecimal collision category/mask filters), glTF node-name, and Lua Script Set inspector edits. glTF node names
+are trimmed, limited to 1,024 UTF-8 bytes, and reject control characters; an
+empty name removes the optional name component. Imported mesh source URI, mesh
+index, and source node index are shown as read-only metadata. SceneHistory stores versioned scene
 snapshots, retains at most 128 snapshots and 64 MiB of serialized data by
 default, evicts oldest history when bounded capacity is reached, and clears
 redo history after a new edit. Undo/redo restores through the scene loader's
 staging path. Because restoration rebuilds entity handles, the GUI clears
 selection and viewport-camera selections after each restore. Scene file loading
-starts a fresh history. Broader component editing and asset reimport/change
-tracking remain outstanding. Scene save and
+starts a fresh history. Additional renderer/material and custom component
+editing, plus asset reimport/change tracking, remain outstanding. Scene save and
 save-as use bounded serialization and project-root/symlink checks. During Play
 mode, the GUI watches `assets/scripts`.
 If the directory is absent when Play starts, the GUI checks for its creation every

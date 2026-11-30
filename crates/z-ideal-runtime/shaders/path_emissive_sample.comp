@@ -1,0 +1,73 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+struct Triangle { vec4 a; vec4 b; vec4 c; };
+struct Material { vec4 base_metallic; vec4 emissive_roughness; };
+struct EmitterSample { vec4 position; vec4 normal; vec4 emissive; vec4 pdf_area; };
+layout(set=0,binding=0,std430) readonly buffer Triangles { Triangle values[]; } triangles;
+layout(set=0,binding=1,std430) readonly buffer Materials { Material values[]; } materials;
+layout(set=0,binding=2,std430) readonly buffer RandomSamples { vec4 values[]; } random_samples;
+layout(set=0,binding=3,std430) readonly buffer EmitterIndices { uint values[]; } emitter_indices;
+layout(set=0,binding=4,std430) writeonly buffer EmitterSamples { EmitterSample values[]; } emitter_samples;
+layout(push_constant) uniform Parameters { uint sample_count; uint triangle_count; uint emitter_count; uint reserved; } parameters;
+bool finite_vec3(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+bool valid_material(Material m) {
+    return !any(isnan(m.base_metallic)) && !any(isinf(m.base_metallic))
+        && !any(isnan(m.emissive_roughness)) && !any(isinf(m.emissive_roughness))
+        && all(greaterThanEqual(m.base_metallic.rgb,vec3(0.0)))
+        && all(greaterThanEqual(m.emissive_roughness.rgb,vec3(0.0)))
+        && m.base_metallic.w>=0.0 && m.base_metallic.w<=1.0
+        && m.emissive_roughness.w>=0.0 && m.emissive_roughness.w<=1.0;
+}
+bool is_emitter(Material m) { return any(greaterThan(m.emissive_roughness.rgb,vec3(0.0))); }
+void no_emitter(uint i) {
+    emitter_samples.values[i].position=vec4(0.0);
+    emitter_samples.values[i].normal=vec4(0.0);
+    emitter_samples.values[i].emissive=vec4(0.0);
+    emitter_samples.values[i].pdf_area=vec4(0.0);
+}
+void invalid(uint i) {
+    emitter_samples.values[i].position=vec4(0.0);
+    emitter_samples.values[i].normal=vec4(0.0);
+    emitter_samples.values[i].emissive=vec4(0.0);
+    emitter_samples.values[i].pdf_area=vec4(-1.0,0.0,0.0,0.0);
+}
+void main() {
+    uint sample_index=gl_GlobalInvocationID.x;
+    if(sample_index>=parameters.sample_count)return;
+    if(parameters.triangle_count==0u||parameters.reserved!=0u
+       ||parameters.emitter_count>parameters.triangle_count) { invalid(sample_index); return; }
+    if(parameters.emitter_count==0u) { no_emitter(sample_index); return; }
+    vec4 random_value=random_samples.values[sample_index];
+    if(any(isnan(random_value))||any(isinf(random_value))
+       ||any(lessThan(random_value.xyz,vec3(0.0)))||any(greaterThanEqual(random_value.xyz,vec3(1.0)))
+       ||random_value.w!=0.0) { invalid(sample_index); return; }
+    uint selected=min(uint(random_value.x*float(parameters.emitter_count)),parameters.emitter_count-1u);
+    uint emitter_index=emitter_indices.values[selected];
+    if(emitter_index>=parameters.triangle_count) { invalid(sample_index); return; }
+    Material material=materials.values[emitter_index];
+    if(!valid_material(material)||!is_emitter(material)) { invalid(sample_index); return; }
+    Triangle selected_triangle=triangles.values[emitter_index];
+    if(!finite_vec3(selected_triangle.a.xyz)||!finite_vec3(selected_triangle.b.xyz)||!finite_vec3(selected_triangle.c.xyz)) { invalid(sample_index); return; }
+    vec3 selected_cross=cross(selected_triangle.b.xyz-selected_triangle.a.xyz,selected_triangle.c.xyz-selected_triangle.a.xyz);
+    float selected_cross_length=length(selected_cross);
+    if(!(selected_cross_length>2.0e-12)||isnan(selected_cross_length)||isinf(selected_cross_length)) { invalid(sample_index); return; }
+    uint emitter_count=parameters.emitter_count;
+    Triangle triangle=selected_triangle;
+    vec3 cross_value=selected_cross;
+    float cross_length=selected_cross_length;
+    float area=0.5*cross_length;
+    float root=sqrt(random_value.y);
+    float bary_a=1.0-root;
+    float bary_b=root*(1.0-random_value.z);
+    float bary_c=root*random_value.z;
+    vec3 position=triangle.a.xyz*bary_a+triangle.b.xyz*bary_b+triangle.c.xyz*bary_c;
+    vec3 normal=cross_value/cross_length;
+    float pdf_area=1.0/(float(emitter_count)*area);
+    vec3 emission=material.emissive_roughness.rgb;
+    if(!finite_vec3(position)||!finite_vec3(normal)||!finite_vec3(emission)
+       ||!(pdf_area>0.0)||isnan(pdf_area)||isinf(pdf_area)) { invalid(sample_index); return; }
+    emitter_samples.values[sample_index].position=vec4(position,0.0);
+    emitter_samples.values[sample_index].normal=vec4(normal,0.0);
+    emitter_samples.values[sample_index].emissive=vec4(emission,0.0);
+    emitter_samples.values[sample_index].pdf_area=vec4(pdf_area,0.0,0.0,0.0);
+}

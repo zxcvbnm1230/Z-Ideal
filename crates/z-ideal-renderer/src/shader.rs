@@ -96,6 +96,8 @@ pub struct ShaderReflection {
     pub vertex_inputs: Vec<ShaderVertexInput>,
     /// Push-constant block size in bytes, if declared.
     pub push_constant_size: Option<u32>,
+    /// Compute shader local invocation dimensions from `LocalSize`, if compute.
+    pub local_workgroup_size: Option<[u32; 3]>,
 }
 
 /// Compiled SPIR-V words and their validated shader interface.
@@ -275,6 +277,8 @@ const OP_CONSTANT: u16 = 43;
 const OP_VARIABLE: u16 = 59;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_EXECUTION_MODE: u16 = 16;
+const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
 
 const DECORATION_BUILT_IN: u32 = 11;
 const DECORATION_LOCATION: u32 = 30;
@@ -341,6 +345,7 @@ struct SpirvModule {
     decorations: HashMap<u32, Decorations>,
     member_decorations: HashMap<(u32, u32), MemberDecorations>,
     variables: Vec<Variable>,
+    local_workgroup_size: Option<[u32; 3]>,
 }
 
 fn reflect_spirv(words: &[u32], stage: ShaderStage) -> Result<ShaderReflection, VulkanError> {
@@ -348,6 +353,17 @@ fn reflect_spirv(words: &[u32], stage: ShaderStage) -> Result<ShaderReflection, 
     let mut descriptors = Vec::new();
     let mut vertex_inputs = Vec::new();
     let mut push_constant_size = None;
+    let local_workgroup_size = if stage == ShaderStage::Compute {
+        let size = module
+            .local_workgroup_size
+            .ok_or(VulkanError::InvalidSpirv)?;
+        if size.contains(&0) {
+            return Err(VulkanError::InvalidSpirv);
+        }
+        Some(size)
+    } else {
+        None
+    };
 
     for variable in &module.variables {
         let pointer = module
@@ -439,6 +455,7 @@ fn reflect_spirv(words: &[u32], stage: ShaderStage) -> Result<ShaderReflection, 
         descriptors,
         vertex_inputs,
         push_constant_size,
+        local_workgroup_size,
     })
 }
 
@@ -466,6 +483,14 @@ fn parse_spirv(words: &[u32]) -> Result<SpirvModule, VulkanError> {
         }
         let operands = &words[cursor + 1..cursor + word_count];
         match opcode {
+            OP_EXECUTION_MODE
+                if operands.len() >= 5 && operands[1] == EXECUTION_MODE_LOCAL_SIZE =>
+            {
+                let size = [operands[2], operands[3], operands[4]];
+                if module.local_workgroup_size.replace(size).is_some() {
+                    return Err(VulkanError::InvalidSpirv);
+                }
+            }
             OP_TYPE_BOOL if !operands.is_empty() => {
                 module.types.insert(operands[0], SpirvType::Bool);
             }
@@ -898,6 +923,17 @@ void main() { vec4 a = texture(base_color, vec2(0.5)); vec4 b = texture(sampler2
                 (2, 1, vk::DescriptorType::STORAGE_BUFFER),
             ]
         );
+    }
+
+    #[test]
+    fn reflects_compute_local_workgroup_dimensions() {
+        let source = r#"#version 450 core
+layout(local_size_x = 8, local_size_y = 2, local_size_z = 1) in;
+void main() {}
+"#;
+        let shader = compile_glsl(source, &ShaderCompileConfig::new(ShaderStage::Compute))
+            .expect("valid compute shader compiles");
+        assert_eq!(shader.reflection.local_workgroup_size, Some([8, 2, 1]));
     }
 
     #[test]

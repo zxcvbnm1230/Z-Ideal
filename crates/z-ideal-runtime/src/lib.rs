@@ -8,14 +8,35 @@ mod gltf_material;
 mod gltf_pbr;
 mod gltf_scene;
 mod path_bsdf;
+mod path_emissive_hit_mis_gpu;
+mod path_emissive_nee_gpu;
+mod path_emissive_sample_gpu;
 mod path_environment;
+mod path_environment_miss_gpu;
+mod path_environment_miss_mis_gpu;
+mod path_environment_nee_gpu;
+mod path_environment_sample_gpu;
 mod path_integrator;
+mod path_queue_descriptors;
+mod path_queue_resources;
+mod path_queue_step_gpu;
+mod path_radiance_accumulate_gpu;
+mod path_roulette_descriptors;
+mod path_roulette_gpu;
 mod path_sampling;
+mod path_trace_descriptors;
+mod path_trace_execution;
+mod path_trace_parameters;
+mod path_trace_plan;
+mod path_trace_scene_resources;
+mod progressive_radiance_gpu;
 mod ray_query;
 mod render_scene;
 mod scene_renderer;
 mod script_component;
 mod script_package;
+mod secondary_bounce_descriptors;
+mod secondary_bounce_gpu;
 mod shadow;
 mod simulation;
 mod ssao;
@@ -73,27 +94,125 @@ pub use gltf_scene::{
 };
 pub use path_bsdf::{
     PathBsdfError, PathBsdfEvaluation, PathBsdfSample, evaluate_metallic_roughness_bsdf,
-    sample_metallic_roughness_bsdf,
+    sample_metallic_roughness_bsdf, sample_metallic_roughness_bsdf_with_sample,
+};
+pub use path_emissive_hit_mis_gpu::{
+    PATH_EMISSIVE_HIT_MIS_COMPUTE_SHADER, PathEmissiveHitMisError, PathEmissiveHitMisInput,
+    PathEmissiveHitMisParameters, VulkanPathEmissiveHitMis, compile_path_emissive_hit_mis_shader,
+    encode_path_emissive_hit_mis_inputs, path_emissive_hit_mis_weight,
+};
+pub use path_emissive_nee_gpu::{
+    PATH_EMISSIVE_NEE_COMPUTE_SHADER, PathEmissiveNeeContribution, PathEmissiveNeeError,
+    PathEmissiveNeeInput, PathEmissiveNeeParameters, PathEmissiveTriangleSample,
+    VulkanPathEmissiveNee, compile_path_emissive_nee_shader, encode_path_emissive_samples,
+    evaluate_path_emissive_nee, sample_path_emissive_triangle,
+};
+pub use path_emissive_sample_gpu::{
+    PATH_EMISSIVE_SAMPLE_COMPUTE_SHADER, PathEmissiveSampleError, PathEmissiveSampleParameters,
+    VulkanPathEmissiveSampler, compile_path_emissive_sample_shader, decode_path_emissive_sample,
+    encode_path_emissive_random_samples, encode_path_emissive_triangle_indices,
 };
 pub use path_environment::{EnvironmentDirectionSample, PathEnvironmentError, PathEnvironmentMap};
+pub use path_environment_miss_gpu::{
+    PATH_ENVIRONMENT_MISS_COMPUTE_SHADER, PathEnvironmentMissError, PathEnvironmentMissParameters,
+    VulkanPathEnvironmentMiss, compile_path_environment_miss_shader,
+    encode_path_environment_pixels,
+};
+pub use path_environment_miss_mis_gpu::{
+    PATH_ENVIRONMENT_MISS_MIS_COMPUTE_SHADER, PathEnvironmentMissMisError,
+    PathEnvironmentMissMisParameters, VulkanPathEnvironmentMissMis,
+    compile_path_environment_miss_mis_shader, path_environment_miss_mis_weight,
+};
+pub use path_environment_nee_gpu::{
+    PATH_ENVIRONMENT_NEE_COMPUTE_SHADER, PathEnvironmentNeeContribution, PathEnvironmentNeeError,
+    PathEnvironmentNeeInput, PathEnvironmentNeeParameters, VulkanPathEnvironmentNee,
+    compile_path_environment_nee_shader, evaluate_path_environment_nee,
+};
+pub use path_environment_sample_gpu::{
+    PATH_ENVIRONMENT_SAMPLE_COMPUTE_SHADER, PathEnvironmentSampleError,
+    PathEnvironmentSampleParameters, VulkanPathEnvironmentSampler,
+    compile_path_environment_sample_shader, encode_path_environment_random_samples,
+    encode_path_environment_sampling_cdf,
+};
 pub use path_integrator::{
     MAX_PATH_BOUNCES, PathIntegratorError, PathTraceConfig, PathTraceResult, trace_path,
     trace_path_with_environment_map,
 };
+pub use path_queue_descriptors::{
+    PathQueueDescriptorError, PathQueueStepDescriptorLease, VulkanPathQueueStepDescriptorSet,
+    path_queue_step_descriptor_layout, path_queue_step_descriptor_pool,
+    write_path_queue_step_descriptors,
+};
+pub use path_queue_resources::{PathQueueResourcesError, PathQueueSlot, VulkanPathQueueResources};
+pub use path_queue_step_gpu::{
+    PATH_QUEUE_STEP_COMPUTE_SHADER, PathQueueStepError, PathQueueStepParameters,
+    VulkanPathQueueStep, compile_path_queue_step_shader,
+};
+pub use path_radiance_accumulate_gpu::{
+    PATH_RADIANCE_ACCUMULATE_COMPUTE_SHADER, PathRadianceAccumulateParameters,
+    compile_path_radiance_accumulate_shader,
+};
+pub use path_roulette_descriptors::{
+    PathRouletteDescriptorError, PathRouletteDescriptorLease, VulkanPathRouletteDescriptorSet,
+    path_roulette_descriptor_layout, path_roulette_descriptor_pool,
+};
+pub use path_roulette_gpu::{
+    PATH_ROULETTE_COMPUTE_SHADER, PathRouletteError, PathRouletteParameters, VulkanPathRoulette,
+    compile_path_roulette_shader, evaluate_path_russian_roulette,
+};
 pub use path_sampling::{
-    HemisphereSample, PathSampler, PathSamplingError, sample_cosine_weighted_hemisphere,
-    spawn_secondary_ray,
+    HemisphereSample, PathBounceSampleBuffers, PathBounceSamples, PathSampler, PathSamplingError,
+    encode_path_bounce_sample_buffers, generate_path_bounce_samples,
+    sample_cosine_weighted_hemisphere, spawn_secondary_ray,
+};
+pub use path_trace_descriptors::{
+    PathTraceBindingAccess, PathTraceBindingRole, PathTraceBufferBinding,
+    PathTraceDescriptorLayoutError, PathTraceDescriptorLayoutSet, PathTraceDescriptorPoolsError,
+    PathTraceResourceProducer, PathTraceSceneBindings, PathTraceStageBinding,
+    PathTraceStageDescriptorError, PathTraceStageResources, PathTraceStageResourcesError,
+    VulkanPathTraceDescriptorPools, VulkanPathTraceStageDescriptorSet, path_trace_stage_bindings,
+};
+pub use path_trace_execution::{
+    PATH_TRACE_STAGE_COUNT, PathTraceExecutionCoordinator, PathTraceExecutionError,
+    PathTraceImageAccess, PathTracePipelineBuildError, PathTracePipelineSet,
+    PathTraceResourceAccess, PathTraceSamplerAccess, PathTraceStageCommand,
+    VulkanPathTracePipelines, compile_path_trace_shader_modules,
+};
+pub use path_trace_parameters::{
+    PathTraceStageParameterConfig, PathTraceStageParameterError, PathTraceStagePushConstants,
+    path_trace_stage_push_constants,
+};
+pub use path_trace_plan::{
+    PathTraceDispatch, PathTraceDispatchPlan, PathTraceDispatchStage, PathTracePlanError,
+};
+pub use path_trace_scene_resources::{PathTraceSceneResourcesError, VulkanPathTraceSceneResources};
+pub use progressive_radiance_gpu::{
+    GpuRadianceAccumulation, PROGRESSIVE_RADIANCE_COMPUTE_SHADER, ProgressiveRadianceError,
+    ProgressiveRadianceParameters, VulkanProgressiveRadianceAccumulator,
+    compile_progressive_radiance_shader, decode_radiance_accumulation, decode_resolved_radiance,
+    encode_radiance_samples,
 };
 pub use ray_query::{
     BVH_RAY_QUERY_COMPUTE_SHADER, BvhRayQueryError, GpuRay, GpuRayHit, GpuTriangle,
-    VulkanBvhRayQueryRenderer, compile_bvh_ray_query_shader, decode_ray_hit, encode_bvh_nodes,
-    encode_bvh_primitive_indices, encode_bvh_triangles, encode_query_rays,
+    VulkanBvhBuffers, VulkanBvhRayQueryRenderer, compile_bvh_ray_query_shader, decode_ray_hit,
+    encode_bvh_nodes, encode_bvh_primitive_indices, encode_bvh_triangles, encode_query_rays,
 };
 pub use render_scene::{
     RenderMeshInstance, RenderSceneExtractionError, RenderSceneSnapshot, TransparentSortError,
     extract_render_scene, sort_transparent_mesh_instances_back_to_front,
 };
 pub use scene_renderer::{VulkanSceneRenderer, VulkanSceneRendererError, VulkanSceneViewport};
+pub use secondary_bounce_descriptors::{
+    SecondaryBounceDescriptorError, SecondaryBounceDescriptorLease,
+    VulkanSecondaryBounceDescriptorSet, secondary_bounce_descriptor_layout,
+    secondary_bounce_descriptor_pool,
+};
+pub use secondary_bounce_gpu::{
+    GpuPathRandomSample, GpuSecondaryRay, SECONDARY_BOUNCE_COMPUTE_SHADER, SecondaryBounceError,
+    SecondaryBounceParameters, SecondaryBounceResult, VulkanSecondaryBounceRenderer,
+    compile_secondary_bounce_shader, decode_secondary_bounce, encode_path_materials,
+    encode_path_random_samples,
+};
 pub use shadow::{
     SHADOW_FRAGMENT_SHADER, SHADOW_VERTEX_SHADER, VulkanShadowRenderer, VulkanShadowRendererError,
     compile_shadow_shaders,

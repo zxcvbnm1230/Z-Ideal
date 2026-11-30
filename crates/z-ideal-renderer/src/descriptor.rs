@@ -1,8 +1,12 @@
 //! Explicitly owned Vulkan descriptor layouts and pools.
 use ash::vk;
+use ash::vk::Handle;
 use std::collections::HashSet;
 
-use crate::{VulkanBuffer, VulkanDevice, VulkanError, VulkanImageView, VulkanSampler, api_error};
+use crate::{
+    ShaderReflection, VulkanBuffer, VulkanDevice, VulkanError, VulkanImageView, VulkanSampler,
+    api_error,
+};
 
 /// One binding in a descriptor-set layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +26,53 @@ pub struct DescriptorBinding {
 pub struct DescriptorSetLayoutConfig {
     /// Bindings in the layout; an empty layout is valid.
     pub bindings: Vec<DescriptorBinding>,
+}
+
+/// Errors while deriving a descriptor-set layout from reflected shader interfaces.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorLayoutReflectionError {
+    /// Shaders disagree about the type or array length of one set/binding pair.
+    #[error("shader reflections disagree about a descriptor binding type or count")]
+    ConflictingBinding,
+}
+
+impl DescriptorSetLayoutConfig {
+    /// Derives one descriptor-set layout from one or more reflected shader interfaces.
+    ///
+    /// Bindings for other set indices are ignored. Matching declarations across
+    /// shader stages are merged by OR-ing their stage flags; incompatible descriptor
+    /// types or array lengths are rejected. The resulting bindings are sorted by
+    /// binding number and can be passed directly to VulkanDescriptorSetLayout.
+    pub fn from_shader_reflections<'a>(
+        reflections: impl IntoIterator<Item = &'a ShaderReflection>,
+        set: u32,
+    ) -> Result<Self, DescriptorLayoutReflectionError> {
+        let mut bindings: Vec<DescriptorBinding> = Vec::new();
+        for reflection in reflections {
+            for reflected in reflection.descriptors.iter().filter(|item| item.set == set) {
+                if let Some(existing) = bindings
+                    .iter_mut()
+                    .find(|item| item.binding == reflected.binding)
+                {
+                    if existing.descriptor_type != reflected.descriptor_type
+                        || existing.descriptor_count != reflected.descriptor_count
+                    {
+                        return Err(DescriptorLayoutReflectionError::ConflictingBinding);
+                    }
+                    existing.stage_flags |= reflected.stage;
+                } else {
+                    bindings.push(DescriptorBinding {
+                        binding: reflected.binding,
+                        descriptor_type: reflected.descriptor_type,
+                        descriptor_count: reflected.descriptor_count,
+                        stage_flags: reflected.stage,
+                    });
+                }
+            }
+        }
+        bindings.sort_unstable_by_key(|binding| binding.binding);
+        Ok(Self { bindings })
+    }
 }
 
 /// One buffer descriptor update for a uniform or storage buffer binding.
@@ -159,6 +210,58 @@ pub struct DescriptorPoolConfig {
     pub max_sets: u32,
     /// Descriptor capacities by descriptor kind.
     pub pool_sizes: Vec<DescriptorPoolSize>,
+}
+
+/// Errors while deriving descriptor-pool capacity from a set layout.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorPoolConfigError {
+    /// A descriptor pool must permit at least one allocated set.
+    #[error("descriptor pool max_sets must be non-zero")]
+    EmptyPool,
+    /// Descriptor capacity arithmetic exceeded u32.
+    #[error("descriptor pool descriptor capacity overflowed u32")]
+    CapacityOverflow,
+}
+
+impl DescriptorPoolConfig {
+    /// Derives descriptor-type capacities for allocating multiple copies of one layout.
+    ///
+    /// Counts are aggregated by descriptor type and multiplied by max_sets
+    /// with checked arithmetic. Use explicit aggregation when a pool serves
+    /// multiple different layouts.
+    pub fn for_layout(
+        layout: &DescriptorSetLayoutConfig,
+        max_sets: u32,
+    ) -> Result<Self, DescriptorPoolConfigError> {
+        if max_sets == 0 {
+            return Err(DescriptorPoolConfigError::EmptyPool);
+        }
+        let mut pool_sizes: Vec<DescriptorPoolSize> = Vec::new();
+        for binding in &layout.bindings {
+            let count = binding
+                .descriptor_count
+                .checked_mul(max_sets)
+                .ok_or(DescriptorPoolConfigError::CapacityOverflow)?;
+            if let Some(existing) = pool_sizes
+                .iter_mut()
+                .find(|entry| entry.descriptor_type == binding.descriptor_type)
+            {
+                existing.descriptor_count = existing
+                    .descriptor_count
+                    .checked_add(count)
+                    .ok_or(DescriptorPoolConfigError::CapacityOverflow)?;
+            } else {
+                pool_sizes.push(DescriptorPoolSize {
+                    descriptor_type: binding.descriptor_type,
+                    descriptor_count: count,
+                });
+            }
+        }
+        Ok(Self {
+            max_sets,
+            pool_sizes,
+        })
+    }
 }
 
 /// Owns a Vulkan descriptor pool and all sets allocated from it.
@@ -394,7 +497,10 @@ impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
                         descriptor_type: binding.descriptor_type,
                         info: DescriptorInfoIndex::Image(index),
                     });
-                    retained_resources.push(RetainedDescriptorResource::ImageView(write.view));
+                    retained_resources.push(RetainedDescriptorResource::ImageView {
+                        view: write.view,
+                        layout: write.image_layout,
+                    });
                     if let Some(sampler) = write.sampler {
                         retained_resources.push(RetainedDescriptorResource::Sampler(sampler));
                     }
@@ -508,8 +614,58 @@ pub(super) struct DynamicOffsetRequirement {
     pub buffer_size: vk::DeviceSize,
 }
 
-trait DescriptorLeaseMarker {}
-impl DescriptorLeaseMarker for DescriptorResourceLease<'_, '_, '_, '_, '_, '_> {}
+trait DescriptorLeaseMarker {
+    fn buffer_ids(&self) -> Vec<u64>;
+    fn image_view_ids(&self) -> Vec<u64>;
+    fn image_view_layouts(&self) -> Vec<(u64, vk::ImageLayout)>;
+    fn sampler_ids(&self) -> Vec<u64>;
+    fn has_non_buffer_resources(&self) -> bool;
+}
+impl DescriptorLeaseMarker for DescriptorResourceLease<'_, '_, '_, '_, '_, '_> {
+    fn buffer_ids(&self) -> Vec<u64> {
+        self.retained_resources
+            .iter()
+            .filter_map(|resource| match resource {
+                RetainedDescriptorResource::Buffer(buffer) => Some(buffer.handle().as_raw()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn image_view_ids(&self) -> Vec<u64> {
+        self.retained_resources
+            .iter()
+            .filter_map(|resource| match resource {
+                RetainedDescriptorResource::ImageView { view, .. } => Some(view.handle().as_raw()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn image_view_layouts(&self) -> Vec<(u64, vk::ImageLayout)> {
+        self.retained_resources
+            .iter()
+            .filter_map(|resource| match resource {
+                RetainedDescriptorResource::ImageView { view, layout } => {
+                    Some((view.handle().as_raw(), *layout))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    fn sampler_ids(&self) -> Vec<u64> {
+        self.retained_resources
+            .iter()
+            .filter_map(|resource| match resource {
+                RetainedDescriptorResource::Sampler(sampler) => Some(sampler.handle().as_raw()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn has_non_buffer_resources(&self) -> bool {
+        self.retained_resources
+            .iter()
+            .any(|resource| !matches!(resource, RetainedDescriptorResource::Buffer(_)))
+    }
+}
 
 /// A borrowable descriptor-set lease reference for command-buffer recording.
 #[derive(Clone, Copy)]
@@ -521,9 +677,54 @@ pub struct DescriptorSetLeaseRef<'lease> {
     pub(super) dynamic_offsets: &'lease [DynamicOffsetRequirement],
 }
 
+impl DescriptorSetLeaseRef<'_> {
+    /// Returns raw identities of buffers retained by this descriptor lease.
+    /// These opaque Vulkan handles must not be persisted beyond the lease.
+    #[must_use]
+    pub fn buffer_ids(&self) -> Vec<u64> {
+        self._lease.buffer_ids()
+    }
+
+    /// Returns the descriptor-set layout handle used to allocate this set.
+    /// The handle is only valid while this lease reference remains alive.
+    #[must_use]
+    pub const fn layout_handle(&self) -> vk::DescriptorSetLayout {
+        self.layout_handle
+    }
+
+    /// Returns raw identities of image views retained by this descriptor lease.
+    /// These opaque Vulkan handles must not be persisted beyond the lease.
+    #[must_use]
+    pub fn image_view_ids(&self) -> Vec<u64> {
+        self._lease.image_view_ids()
+    }
+
+    /// Returns each retained image-view identity and its descriptor-declared layout.
+    #[must_use]
+    pub fn image_view_layouts(&self) -> Vec<(u64, vk::ImageLayout)> {
+        self._lease.image_view_layouts()
+    }
+
+    /// Returns raw identities of samplers retained by this descriptor lease.
+    /// These opaque Vulkan handles must not be persisted beyond the lease.
+    #[must_use]
+    pub fn sampler_ids(&self) -> Vec<u64> {
+        self._lease.sampler_ids()
+    }
+
+    /// Returns whether the lease retains image views or samplers.
+    #[must_use]
+    pub fn has_non_buffer_resources(&self) -> bool {
+        self._lease.has_non_buffer_resources()
+    }
+}
+
 enum RetainedDescriptorResource<'resource, 'image, 'device> {
     Buffer(&'resource VulkanBuffer<'device>),
-    ImageView(&'resource VulkanImageView<'image, 'device>),
+    ImageView {
+        view: &'resource VulkanImageView<'image, 'device>,
+        layout: vk::ImageLayout,
+    },
     Sampler(&'resource VulkanSampler<'device>),
 }
 
@@ -579,7 +780,7 @@ impl DescriptorResourceLease<'_, '_, '_, '_, '_, '_> {
         self.retained_resources
             .iter()
             .filter_map(|resource| match resource {
-                RetainedDescriptorResource::ImageView(view) => {
+                RetainedDescriptorResource::ImageView { view, .. } => {
                     let _ = view.handle();
                     Some(())
                 }
@@ -1335,5 +1536,121 @@ mod tests {
                 Err(VulkanError::InvalidDescriptorPoolConfig)
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod reflection_layout_tests {
+    use super::*;
+    use crate::{ShaderDescriptorBinding, ShaderStage};
+
+    fn reflection(
+        stage: ShaderStage,
+        descriptor_type: vk::DescriptorType,
+        descriptor_count: u32,
+    ) -> ShaderReflection {
+        ShaderReflection {
+            stage,
+            entry_point: "main".to_owned(),
+            descriptors: vec![ShaderDescriptorBinding {
+                set: 0,
+                binding: 2,
+                descriptor_type,
+                descriptor_count,
+                stage: stage.vulkan_flags(),
+            }],
+            vertex_inputs: Vec::new(),
+            push_constant_size: None,
+            local_workgroup_size: None,
+        }
+    }
+
+    #[test]
+    fn reflected_layout_merges_stage_visibility_and_sorts_bindings() {
+        let vertex = reflection(ShaderStage::Vertex, vk::DescriptorType::STORAGE_BUFFER, 1);
+        let fragment = reflection(ShaderStage::Fragment, vk::DescriptorType::STORAGE_BUFFER, 1);
+        let layout = DescriptorSetLayoutConfig::from_shader_reflections([&fragment, &vertex], 0)
+            .expect("compatible reflected layouts");
+        assert_eq!(layout.bindings.len(), 1);
+        assert_eq!(layout.bindings[0].binding, 2);
+        assert_eq!(
+            layout.bindings[0].descriptor_type,
+            vk::DescriptorType::STORAGE_BUFFER
+        );
+        assert_eq!(
+            layout.bindings[0].stage_flags,
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
+        );
+    }
+
+    #[test]
+    fn pool_config_aggregates_descriptor_types_with_checked_capacity() {
+        let layout = DescriptorSetLayoutConfig {
+            bindings: vec![
+                DescriptorBinding {
+                    binding: 0,
+                    descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 2,
+                    stage_flags: vk::ShaderStageFlags::COMPUTE,
+                },
+                DescriptorBinding {
+                    binding: 1,
+                    descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: vk::ShaderStageFlags::COMPUTE,
+                },
+                DescriptorBinding {
+                    binding: 2,
+                    descriptor_type: vk::DescriptorType::SAMPLER,
+                    descriptor_count: 3,
+                    stage_flags: vk::ShaderStageFlags::COMPUTE,
+                },
+            ],
+        };
+        let pool = DescriptorPoolConfig::for_layout(&layout, 4).expect("derive pool capacity");
+        assert_eq!(pool.max_sets, 4);
+        assert_eq!(
+            pool.pool_sizes,
+            vec![
+                DescriptorPoolSize {
+                    descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 12
+                },
+                DescriptorPoolSize {
+                    descriptor_type: vk::DescriptorType::SAMPLER,
+                    descriptor_count: 12
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pool_config_rejects_zero_sets_and_capacity_overflow() {
+        let layout = DescriptorSetLayoutConfig {
+            bindings: vec![DescriptorBinding {
+                binding: 0,
+                descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: u32::MAX,
+                stage_flags: vk::ShaderStageFlags::COMPUTE,
+            }],
+        };
+        assert_eq!(
+            DescriptorPoolConfig::for_layout(&layout, 0),
+            Err(DescriptorPoolConfigError::EmptyPool)
+        );
+        assert_eq!(
+            DescriptorPoolConfig::for_layout(&layout, 2),
+            Err(DescriptorPoolConfigError::CapacityOverflow)
+        );
+    }
+
+    #[test]
+    fn reflected_layout_rejects_conflicting_descriptor_types() {
+        let storage = reflection(ShaderStage::Compute, vk::DescriptorType::STORAGE_BUFFER, 1);
+        let uniform = reflection(ShaderStage::Vertex, vk::DescriptorType::UNIFORM_BUFFER, 1);
+        assert_eq!(
+            DescriptorSetLayoutConfig::from_shader_reflections([&storage, &uniform], 0),
+            Err(DescriptorLayoutReflectionError::ConflictingBinding)
+        );
     }
 }

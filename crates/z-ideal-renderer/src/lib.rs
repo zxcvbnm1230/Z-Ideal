@@ -40,10 +40,11 @@ pub use command::{
     VulkanCommandPool, VulkanQueue, VulkanSubmission,
 };
 pub use descriptor::{
-    BufferDescriptorWrite, DescriptorBinding, DescriptorPoolConfig, DescriptorPoolSize,
-    DescriptorResourceLease, DescriptorResourceWrite, DescriptorSetLayoutConfig,
-    DescriptorSetLeaseRef, ImageDescriptorWrite, SamplerDescriptorWrite, VulkanDescriptorPool,
-    VulkanDescriptorSet, VulkanDescriptorSetLayout,
+    BufferDescriptorWrite, DescriptorBinding, DescriptorLayoutReflectionError,
+    DescriptorPoolConfig, DescriptorPoolConfigError, DescriptorPoolSize, DescriptorResourceLease,
+    DescriptorResourceWrite, DescriptorSetLayoutConfig, DescriptorSetLeaseRef,
+    ImageDescriptorWrite, SamplerDescriptorWrite, VulkanDescriptorPool, VulkanDescriptorSet,
+    VulkanDescriptorSetLayout,
 };
 pub use environment::{
     EnvironmentCubeError, EnvironmentCubeFace, EnvironmentCubeMap, EnvironmentLightingMaps,

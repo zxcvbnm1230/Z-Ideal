@@ -22,6 +22,9 @@ pub enum PathBsdfError {
     /// The computed BSDF, PDF, or throughput was not finite.
     #[error("BSDF evaluation produced a non-finite result")]
     NonFiniteResult,
+    /// Explicit random samples must be finite and lie in the half-open unit interval.
+    #[error("BSDF random samples must be finite and in [0, 1)")]
+    InvalidSample,
 }
 
 /// A BSDF value and its solid-angle probability density.
@@ -134,15 +137,39 @@ pub fn sample_metallic_roughness_bsdf(
     material: PathMaterial,
     sampler: &mut PathSampler,
 ) -> Result<PathBsdfSample, PathBsdfError> {
+    sample_metallic_roughness_bsdf_with_sample(
+        normal,
+        view_direction,
+        material,
+        [sampler.next_f32(), sampler.next_f32(), sampler.next_f32()],
+    )
+}
+
+/// Samples the metallic-roughness BSDF from explicit uniform random values.
+///
+/// This is the deterministic reference counterpart to GPU sampling kernels: X
+/// selects the diffuse/GGX lobe and YZ select the direction within that lobe.
+pub fn sample_metallic_roughness_bsdf_with_sample(
+    normal: [f32; 3],
+    view_direction: [f32; 3],
+    material: PathMaterial,
+    random: [f32; 3],
+) -> Result<PathBsdfSample, PathBsdfError> {
     validate_material(material)?;
+    if !random
+        .into_iter()
+        .all(|value| value.is_finite() && (0.0..1.0).contains(&value))
+    {
+        return Err(PathBsdfError::InvalidSample);
+    }
     let n = Vec3::from_array(normal);
     let view = Vec3::from_array(view_direction);
     if !unit_vector(n) || !unit_vector(view) || n.dot(view) <= 0.0 {
         return Err(PathBsdfError::InvalidFrame);
     }
 
-    let selection = sampler.next_f32();
-    let sample = sampler.next_2d();
+    let selection = random[0];
+    let sample = [random[1], random[2]];
     let specular_probability = specular_probability(material);
     let direction = if selection < specular_probability {
         sample_ggx_reflection(n, view, sample, material)?
@@ -348,6 +375,26 @@ mod tests {
                 assert_eq!(sample.value, [0.0; 3]);
             }
         }
+    }
+
+    #[test]
+    fn explicit_random_sample_matches_the_seeded_sampler_and_rejects_invalid_values() {
+        let material = material(0.35, 0.42);
+        let normal = [0.0, 0.0, 1.0];
+        let view = [0.2, 0.0, 0.9797959];
+        let mut sampler = PathSampler::new(0x1234, 9);
+        let random = [sampler.next_f32(), sampler.next_f32(), sampler.next_f32()];
+        let mut replay = PathSampler::new(0x1234, 9);
+        let from_stream = sample_metallic_roughness_bsdf(normal, view, material, &mut replay)
+            .expect("sample seeded stream");
+        let from_values =
+            sample_metallic_roughness_bsdf_with_sample(normal, view, material, random)
+                .expect("sample explicit values");
+        assert_eq!(from_stream, from_values);
+        assert_eq!(
+            sample_metallic_roughness_bsdf_with_sample(normal, view, material, [1.0, 0.0, 0.0]),
+            Err(PathBsdfError::InvalidSample)
+        );
     }
 
     #[test]

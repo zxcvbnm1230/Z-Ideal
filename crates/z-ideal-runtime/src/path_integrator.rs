@@ -5,8 +5,8 @@ use z_ideal_renderer::{CpuBvh, Ray};
 
 use crate::{
     PathBsdfError, PathEnvironmentError, PathEnvironmentMap, PathMaterial, PathSampler,
-    PathSamplingError, evaluate_metallic_roughness_bsdf, sample_metallic_roughness_bsdf,
-    spawn_secondary_ray,
+    PathSamplingError, evaluate_metallic_roughness_bsdf,
+    sample_metallic_roughness_bsdf_with_sample, spawn_secondary_ray,
 };
 
 /// Hard upper bound for caller-configured scattering depth.
@@ -173,18 +173,14 @@ impl PathEnvironment<'_> {
         }
     }
 
-    fn sample(
-        self,
-        sampler: &mut PathSampler,
-    ) -> Result<([f32; 3], [f32; 3], f32), PathIntegratorError> {
+    fn sample(self, random: [f32; 3]) -> Result<([f32; 3], [f32; 3], f32), PathIntegratorError> {
         match self {
             Self::Constant(radiance) => {
-                let direction = sample_uniform_sphere(sampler.next_2d()).to_array();
+                let direction = sample_uniform_sphere([random[0], random[1]]).to_array();
                 Ok((direction, radiance, 1.0 / (4.0 * std::f32::consts::PI)))
             }
             Self::Map(map) => {
-                let sample =
-                    map.sample([sampler.next_f32(), sampler.next_f32(), sampler.next_f32()])?;
+                let sample = map.sample(random)?;
                 Ok((sample.direction, sample.radiance, sample.pdf))
             }
         }
@@ -269,6 +265,9 @@ fn trace_path_with_environment(
         };
         radiance += throughput * Vec3::from_array(material.emissive) * emission_weight;
 
+        // Reserve every stage's random inputs together so optional lighting,
+        // terminal depth, and roulette do not perturb later-bounce sequences.
+        let bounce_samples = sampler.next_bounce_samples();
         let environment_direct = sample_environment_direct(
             ray,
             hit,
@@ -279,7 +278,7 @@ fn trace_path_with_environment(
             bvh,
             environment,
             scattering_index < config.max_bounces,
-            sampler,
+            bounce_samples.environment,
         )?;
         radiance += throughput * Vec3::from_array(environment_direct);
 
@@ -296,7 +295,7 @@ fn trace_path_with_environment(
                 materials,
                 emitter_count,
                 scattering_index < config.max_bounces,
-                sampler,
+                bounce_samples.emissive,
             )?;
             radiance += throughput * Vec3::from_array(direct);
         }
@@ -305,8 +304,12 @@ fn trace_path_with_environment(
             break;
         }
 
-        let sample =
-            sample_metallic_roughness_bsdf(normal.to_array(), view.to_array(), material, sampler)?;
+        let sample = sample_metallic_roughness_bsdf_with_sample(
+            normal.to_array(),
+            view.to_array(),
+            material,
+            bounce_samples.bsdf,
+        )?;
         if sample.pdf <= 0.0 || sample.throughput == [0.0; 3] {
             break;
         }
@@ -323,7 +326,7 @@ fn trace_path_with_environment(
             .is_some_and(|start| scattering_bounce >= start)
         {
             let survival_probability = throughput.max_element().clamp(0.05, 0.95);
-            if sampler.next_f32() >= survival_probability {
+            if bounce_samples.roulette >= survival_probability {
                 terminated_by_russian_roulette = true;
                 break;
             }
@@ -365,9 +368,9 @@ fn sample_environment_direct(
     bvh: &CpuBvh,
     environment: PathEnvironment<'_>,
     bsdf_sampling_available: bool,
-    sampler: &mut PathSampler,
+    random: [f32; 3],
 ) -> Result<[f32; 3], PathIntegratorError> {
-    let (direction_array, environment_radiance, light_pdf) = environment.sample(sampler)?;
+    let (direction_array, environment_radiance, light_pdf) = environment.sample(random)?;
     if environment_radiance == [0.0; 3] {
         return Ok([0.0; 3]);
     }
@@ -440,12 +443,12 @@ fn sample_emissive_direct(
     materials: &[PathMaterial],
     emitter_count: usize,
     bsdf_sampling_available: bool,
-    sampler: &mut PathSampler,
+    random: [f32; 3],
 ) -> Result<[f32; 3], PathIntegratorError> {
     if emitter_count == 0 {
         return Ok([0.0; 3]);
     }
-    let selected = (sampler.next_f32() * emitter_count as f32) as usize;
+    let selected = (random[0] * emitter_count as f32) as usize;
     let mut ordinal = 0;
     let mut emitter_id = None;
     for (index, material) in materials.iter().enumerate() {
@@ -464,7 +467,7 @@ fn sample_emissive_direct(
     if !area.is_finite() || area <= 1.0e-12 {
         return Err(PathIntegratorError::InvalidGeometry);
     }
-    let sample = sampler.next_2d();
+    let sample = [random[1], random[2]];
     let root = sample[0].sqrt();
     let bary_a = 1.0 - root;
     let bary_b = root * (1.0 - sample[1]);
