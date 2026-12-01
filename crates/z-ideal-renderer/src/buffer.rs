@@ -64,7 +64,7 @@ impl<'device> VulkanBuffer<'device> {
     /// This form is used by persistent GPU assets that must outlive the stack frame
     /// or owner that created them. The resource keeps the logical device alive until
     /// after its Vulkan buffer and memory allocation have been destroyed.
-    pub(crate) fn new_owned(
+    pub fn new_owned(
         device: &VulkanDevice,
         config: BufferConfig,
     ) -> Result<VulkanBuffer<'static>, VulkanError> {

@@ -50,7 +50,7 @@ pub enum VulkanShadowRendererError {
 /// Use a perspective snapshot for spot lights or an orthographic snapshot for directional
 /// lights. Point-light cubemap shadowing is not provided by this single-view pass.
 pub struct VulkanShadowRenderer<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanGraphicsPipeline<'pipeline, 'layouts, 'device>,
 }
 
@@ -60,7 +60,7 @@ impl<'pipeline, 'layouts, 'device> VulkanShadowRenderer<'pipeline, 'layouts, 'de
     /// base_config must use the uploaded mesh vertex layout and set depth testing/writes.
     /// Color blend attachments must be empty because the target has no color outputs.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         vertex_shader: &'pipeline VulkanShaderModule<'device>,
         fragment_shader: &'pipeline VulkanShaderModule<'device>,
         render_pass: &'pipeline VulkanRenderPass,

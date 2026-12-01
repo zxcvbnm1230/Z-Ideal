@@ -324,13 +324,13 @@ pub struct PathEmissiveNeeParameters {
 
 /// Vulkan compute pipeline for emissive-triangle NEE and BVH visibility.
 pub struct VulkanPathEmissiveNee<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 impl<'pipeline, 'layouts, 'device> VulkanPathEmissiveNee<'pipeline, 'layouts, 'device> {
     /// Creates the eight-storage-buffer compute pipeline.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathEmissiveNeeError> {
         Ok(Self {

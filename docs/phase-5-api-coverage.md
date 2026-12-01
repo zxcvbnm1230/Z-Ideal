@@ -93,5 +93,7 @@ native-call hard deadlines, process isolation, or packaged rendering are complet
 The API coverage gate does not establish hard deadlines for native host calls,
 strict accounting of Rust-side allocations, process isolation, or safe execution
 of untrusted scripts. Those remain separate security/architecture requirements.
-Likewise, it does not establish that packaged-runtime or editor Vulkan scene
-rendering is integrated; those remain separate Phase 5 delivery items.
+Packaged-runtime Vulkan scene rendering is integrated and has separate renderer
+and runtime GPU regressions, including the owned PBR descriptor-set post-fence
+reuse test. This audit does not establish editor Vulkan viewport presentation;
+that remains a separate editor integration task.

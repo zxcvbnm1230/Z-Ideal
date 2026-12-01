@@ -1,7 +1,7 @@
 //! Explicitly owned Vulkan descriptor layouts and pools.
 use ash::vk;
 use ash::vk::Handle;
-use std::collections::HashSet;
+use std::{collections::HashSet, marker::PhantomData, mem::ManuallyDrop, sync::Arc};
 
 use crate::{
     ShaderReflection, VulkanBuffer, VulkanDevice, VulkanError, VulkanImageView, VulkanSampler,
@@ -127,9 +127,10 @@ pub enum DescriptorResourceWrite<'resource, 'image, 'device> {
     Sampler(SamplerDescriptorWrite<'resource, 'device>),
 }
 
-/// Owns a descriptor-set layout and borrows its creating logical device.
+/// Owns a descriptor-set layout and shared ownership of its creating logical device.
 pub struct VulkanDescriptorSetLayout<'device> {
-    pub(super) device: &'device VulkanDevice,
+    pub(super) device: Arc<VulkanDevice>,
+    _device_lifetime: PhantomData<&'device VulkanDevice>,
     handle: vk::DescriptorSetLayout,
     config: DescriptorSetLayoutConfig,
 }
@@ -140,7 +141,23 @@ impl<'device> VulkanDescriptorSetLayout<'device> {
         device: &'device VulkanDevice,
         config: DescriptorSetLayoutConfig,
     ) -> Result<Self, VulkanError> {
+        Self::create(device, config)
+    }
+
+    /// Creates a descriptor-set layout that retains shared ownership of its device.
+    pub fn new_owned(
+        device: &VulkanDevice,
+        config: DescriptorSetLayoutConfig,
+    ) -> Result<VulkanDescriptorSetLayout<'static>, VulkanError> {
+        Self::create(device, config)
+    }
+
+    fn create<'layout>(
+        device: &VulkanDevice,
+        config: DescriptorSetLayoutConfig,
+    ) -> Result<VulkanDescriptorSetLayout<'layout>, VulkanError> {
         validate_layout_config(&config)?;
+        let device_owner = device.shared_owner()?;
         let bindings: Vec<_> = config
             .bindings
             .iter()
@@ -154,7 +171,8 @@ impl<'device> VulkanDescriptorSetLayout<'device> {
             .collect();
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
 
-        // SAFETY: The device is live and all binding data remains valid for the call.
+        // SAFETY: The device is retained by the returned wrapper and all binding data
+        // remains valid through the Vulkan creation call.
         let handle = unsafe {
             device
                 .handle
@@ -162,8 +180,9 @@ impl<'device> VulkanDescriptorSetLayout<'device> {
                 .map_err(|error| api_error("create Vulkan descriptor-set layout", error))?
         };
 
-        Ok(Self {
-            device,
+        Ok(VulkanDescriptorSetLayout {
+            device: device_owner,
+            _device_lifetime: PhantomData,
             handle,
             config,
         })
@@ -269,7 +288,8 @@ impl DescriptorPoolConfig {
 /// Individual sets are not freed. They borrow this pool and are released together
 /// when the pool is destroyed.
 pub struct VulkanDescriptorPool<'device> {
-    device: &'device VulkanDevice,
+    device: Arc<VulkanDevice>,
+    _device_lifetime: PhantomData<&'device VulkanDevice>,
     handle: vk::DescriptorPool,
 }
 
@@ -279,7 +299,15 @@ impl<'device> VulkanDescriptorPool<'device> {
         device: &'device VulkanDevice,
         config: DescriptorPoolConfig,
     ) -> Result<Self, VulkanError> {
+        Self::create(device, config)
+    }
+
+    fn create<'pool>(
+        device: &VulkanDevice,
+        config: DescriptorPoolConfig,
+    ) -> Result<VulkanDescriptorPool<'pool>, VulkanError> {
         validate_pool_config(&config)?;
+        let device_owner = device.shared_owner()?;
         let pool_sizes: Vec<_> = config
             .pool_sizes
             .iter()
@@ -301,7 +329,35 @@ impl<'device> VulkanDescriptorPool<'device> {
                 .map_err(|error| api_error("create Vulkan descriptor pool", error))?
         };
 
-        Ok(Self { device, handle })
+        Ok(VulkanDescriptorPool {
+            device: device_owner,
+            _device_lifetime: PhantomData,
+            handle,
+        })
+    }
+
+    /// Creates a descriptor pool with shared device ownership.
+    pub fn new_owned(
+        device: &VulkanDevice,
+        config: DescriptorPoolConfig,
+    ) -> Result<VulkanDescriptorPool<'static>, VulkanError> {
+        Self::create(device, config)
+    }
+
+    /// Resets the pool and releases all descriptor sets allocated from it.
+    ///
+    /// The caller must ensure that no allocated set or submitted command buffer
+    /// still uses this pool. Set wrappers borrow the pool, enforcing the first
+    /// condition in safe Rust; GPU completion remains the caller's responsibility.
+    pub fn reset(&mut self) -> Result<(), VulkanError> {
+        // SAFETY: The pool is uniquely mutably borrowed, so no live set wrapper
+        // can exist. Callers must also wait for all submissions using its sets.
+        unsafe {
+            self.device
+                .handle
+                .reset_descriptor_pool(self.handle, vk::DescriptorPoolResetFlags::empty())
+                .map_err(|error| api_error("reset Vulkan descriptor pool", error))
+        }
     }
 
     /// Returns the raw descriptor-pool handle.
@@ -319,7 +375,7 @@ impl<'device> VulkanDescriptorPool<'device> {
         &self,
         layout: &'layout VulkanDescriptorSetLayout<'device>,
     ) -> Result<VulkanDescriptorSet<'_, 'layout, 'device>, VulkanError> {
-        if !std::ptr::eq(self.device, layout.device) {
+        if !std::ptr::eq(self.device.as_ref(), layout.device.as_ref()) {
             return Err(VulkanError::DescriptorSetDeviceMismatch);
         }
         let layouts = [layout.handle];
@@ -347,6 +403,59 @@ impl<'device> VulkanDescriptorPool<'device> {
     }
 }
 
+impl VulkanDescriptorPool<'static> {
+    /// Allocates a descriptor set that retains shared ownership of its pool and layout.
+    ///
+    /// Unlike [`Self::allocate_set`], the returned set may be stored alongside the
+    /// pool and layout owners. Dropping the external `Arc`s cannot invalidate the
+    /// set; its pool and layout remain alive until the set is dropped. As with the
+    /// borrowed API, callers must keep each descriptor resource lease alive through
+    /// every submission that uses the set and may rewrite it only after those
+    /// submissions have completed.
+    pub fn allocate_set_owned(
+        self: &Arc<Self>,
+        layout: &Arc<VulkanDescriptorSetLayout<'static>>,
+    ) -> Result<VulkanDescriptorSetOwned, VulkanError> {
+        if !std::ptr::eq(self.device.as_ref(), layout.device.as_ref()) {
+            return Err(VulkanError::DescriptorSetDeviceMismatch);
+        }
+        let layouts = [layout.handle];
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.handle)
+            .set_layouts(&layouts);
+        // SAFETY: The Arc owners retained by the result keep both Vulkan objects
+        // alive. They belong to the same live device and remain valid for allocation.
+        let mut sets = unsafe {
+            self.device
+                .handle
+                .allocate_descriptor_sets(&info)
+                .map_err(|error| api_error("allocate owned Vulkan descriptor set", error))?
+        };
+        let handle = sets.pop().ok_or_else(|| {
+            api_error(
+                "allocate owned Vulkan descriptor set",
+                vk::Result::ERROR_UNKNOWN,
+            )
+        })?;
+
+        // SAFETY: `VulkanDescriptorSetOwned` stores strong Arc references to these
+        // exact allocations and drops its borrowed set wrapper before either Arc.
+        // The wrapper is private and cannot be moved out of the owner.
+        let pool_ref: &'static VulkanDescriptorPool<'static> = unsafe { &*Arc::as_ptr(self) };
+        let layout_ref: &'static VulkanDescriptorSetLayout<'static> =
+            unsafe { &*Arc::as_ptr(layout) };
+        Ok(VulkanDescriptorSetOwned {
+            set: ManuallyDrop::new(VulkanDescriptorSet {
+                _pool: pool_ref,
+                layout: layout_ref,
+                handle,
+            }),
+            _pool: Arc::clone(self),
+            _layout: Arc::clone(layout),
+        })
+    }
+}
+
 impl Drop for VulkanDescriptorPool<'_> {
     fn drop(&mut self) {
         // SAFETY: This wrapper uniquely owns the pool; destroying it releases all sets.
@@ -366,6 +475,51 @@ pub struct VulkanDescriptorSet<'pool, 'layout, 'device> {
     _pool: &'pool VulkanDescriptorPool<'device>,
     layout: &'layout VulkanDescriptorSetLayout<'device>,
     handle: vk::DescriptorSet,
+}
+
+/// An owned descriptor set retaining its descriptor pool and layout.
+///
+/// The set is released with its pool. Resource leases borrow this wrapper and
+/// retain the buffers, image views, and samplers referenced by descriptor writes.
+pub struct VulkanDescriptorSetOwned {
+    set: ManuallyDrop<VulkanDescriptorSet<'static, 'static, 'static>>,
+    _pool: Arc<VulkanDescriptorPool<'static>>,
+    _layout: Arc<VulkanDescriptorSetLayout<'static>>,
+}
+
+impl VulkanDescriptorSetOwned {
+    /// Updates this owned set and returns a lease retaining all referenced resources.
+    /// The lease exclusively borrows the set until dropped and must be kept alive
+    /// through every submission that uses it.
+    pub fn write_descriptors<'set, 'resource, 'image>(
+        &'set mut self,
+        writes: &[DescriptorResourceWrite<'resource, 'image, 'static>],
+    ) -> Result<
+        DescriptorResourceLease<'set, 'resource, 'image, 'static, 'static, 'static>,
+        VulkanError,
+    > {
+        self.set.write_descriptors(writes)
+    }
+
+    /// Returns the descriptor-set layout retained by this set.
+    #[must_use]
+    pub fn layout(&self) -> &VulkanDescriptorSetLayout<'static> {
+        self.set.layout()
+    }
+
+    /// Returns the raw Vulkan descriptor-set handle.
+    #[must_use]
+    pub fn handle(&self) -> vk::DescriptorSet {
+        self.set.handle()
+    }
+}
+
+impl Drop for VulkanDescriptorSetOwned {
+    fn drop(&mut self) {
+        // SAFETY: The set contains references into `_pool` and `_layout`. Drop the
+        // wrapper before Rust drops those Arc fields, preserving both referents.
+        unsafe { ManuallyDrop::drop(&mut self.set) };
+    }
 }
 
 impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
@@ -415,7 +569,7 @@ impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
 
             match write {
                 DescriptorResourceWrite::Buffer(write) => {
-                    if !std::ptr::eq(self._pool.device, write.buffer.device.as_ref()) {
+                    if !std::ptr::eq(self._pool.device.as_ref(), write.buffer.device.as_ref()) {
                         return Err(VulkanError::DescriptorSetDeviceMismatch);
                     }
                     validate_buffer_descriptor_write(
@@ -475,15 +629,18 @@ impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
                     retained_resources.push(RetainedDescriptorResource::Buffer(write.buffer));
                 }
                 DescriptorResourceWrite::Image(write) => {
-                    if !std::ptr::eq(self._pool.device, write.view.image().device.as_ref()) {
+                    if !std::ptr::eq(
+                        self._pool.device.as_ref(),
+                        write.view.image().device.as_ref(),
+                    ) {
                         return Err(VulkanError::DescriptorSetDeviceMismatch);
                     }
                     if write.sampler.is_some_and(|sampler| {
-                        !std::ptr::eq(self._pool.device, sampler.device.as_ref())
+                        !std::ptr::eq(self._pool.device.as_ref(), sampler.device.as_ref())
                     }) {
                         return Err(VulkanError::DescriptorSetDeviceMismatch);
                     }
-                    validate_image_descriptor_write(self._pool.device, binding, write)?;
+                    validate_image_descriptor_write(self._pool.device.as_ref(), binding, write)?;
                     let index = image_infos.len();
                     image_infos.push(
                         vk::DescriptorImageInfo::default()
@@ -507,7 +664,7 @@ impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
                 }
                 DescriptorResourceWrite::Sampler(write) => {
                     validate_sampler_descriptor_binding(binding)?;
-                    if !std::ptr::eq(self._pool.device, write.sampler.device.as_ref()) {
+                    if !std::ptr::eq(self._pool.device.as_ref(), write.sampler.device.as_ref()) {
                         return Err(VulkanError::DescriptorSetDeviceMismatch);
                     }
                     let index = image_infos.len();
@@ -584,6 +741,12 @@ impl<'pool, 'layout, 'device> VulkanDescriptorSet<'pool, 'layout, 'device> {
             .map(DescriptorResourceWrite::Buffer)
             .collect();
         self.write_descriptors(&resources)
+    }
+
+    /// Returns the raw descriptor-set handle.
+    #[must_use]
+    pub const fn handle(&self) -> vk::DescriptorSet {
+        self.handle
     }
 
     /// Returns the layout used to allocate this descriptor set.
@@ -746,7 +909,7 @@ impl DescriptorResourceLease<'_, '_, '_, '_, '_, '_> {
     pub fn as_ref(&self) -> DescriptorSetLeaseRef<'_> {
         DescriptorSetLeaseRef {
             _lease: self,
-            device: self.set._pool.device,
+            device: self.set._pool.device.as_ref(),
             handle: self.set.handle,
             layout_handle: self.set.layout.handle(),
             dynamic_offsets: &self.dynamic_offsets,

@@ -182,14 +182,14 @@ pub struct PathEmissiveHitMisParameters {
 
 /// Vulkan compute pipeline for complementary BSDF-hit emitter MIS.
 pub struct VulkanPathEmissiveHitMis<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanPathEmissiveHitMis<'pipeline, 'layouts, 'device> {
     /// Creates the six-storage-buffer compute pipeline.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathEmissiveHitMisError> {
         Ok(Self {

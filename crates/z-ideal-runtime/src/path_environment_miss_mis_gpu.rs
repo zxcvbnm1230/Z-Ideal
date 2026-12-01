@@ -75,13 +75,13 @@ pub struct PathEnvironmentMissMisParameters {
 }
 /// Vulkan compute pipeline for complementary environment miss MIS weighting.
 pub struct VulkanPathEnvironmentMissMis<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 impl<'pipeline, 'layouts, 'device> VulkanPathEnvironmentMissMis<'pipeline, 'layouts, 'device> {
     /// Creates the five-storage-buffer compute pipeline.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathEnvironmentMissMisError> {
         Ok(Self {

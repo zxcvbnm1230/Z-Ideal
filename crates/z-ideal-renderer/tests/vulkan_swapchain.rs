@@ -1,14 +1,18 @@
 #![cfg(target_os = "linux")]
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use ash::vk;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event_loop::{ActiveEventLoop, EventLoop},
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     platform::wayland::EventLoopBuilderExtWayland,
-    window::{Window, WindowAttributes},
+    window::{Window, WindowAttributes, WindowId},
 };
 use z_ideal_renderer::{
     CommandPoolConfig, FenceWaitResult, FrameStart, ImageConfig, ImageViewConfig,
@@ -22,45 +26,145 @@ use z_ideal_renderer::{
 #[test]
 #[ignore = "requires a Wayland compositor, a Vulkan ICD, and VK_LAYER_KHRONOS_validation"]
 fn swapchain_frame_submission_presents_with_a_depth_attachment_validation_clean() {
+    const RESIZED_EXTENT: [u32; 2] = [96, 64];
+
     struct TestApplication {
         result: Option<Result<(), String>>,
+        window_id: Option<WindowId>,
+        // Keep the renderer before the native window so timeout/error cleanup
+        // destroys the Vulkan surface and swapchain while the window is alive.
+        renderer: Option<VulkanWindowRenderer>,
+        window: Option<Window>,
+        deadline: Option<Instant>,
     }
 
     impl ApplicationHandler for TestApplication {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            if self.window_id.is_some() {
+                return;
+            }
             let attributes: WindowAttributes = Window::default_attributes()
                 .with_title("Z Ideal Vulkan presentation validation")
                 .with_inner_size(PhysicalSize::new(64, 64));
-            let result = event_loop
-                .create_window(attributes)
-                .map_err(|error| error.to_string())
-                .and_then(|window| {
-                    run_swapchain_validation(&window)?;
-                    run_persistent_window_renderer_validation(&window)
-                });
-            self.result = Some(result);
-            event_loop.exit();
+            let result = (|| {
+                let window = event_loop
+                    .create_window(attributes)
+                    .map_err(|error| error.to_string())?;
+                run_swapchain_validation(&window)?;
+                let mut renderer = VulkanWindowRenderer::new(
+                    &window,
+                    &VulkanConfig {
+                        application_name: "Z Ideal persistent window validation".to_owned(),
+                        enable_validation: true,
+                    },
+                    SwapchainConfig::default(),
+                )
+                .map_err(|error| error.to_string())?;
+                for frame_index in 0..3 {
+                    let frame = renderer
+                        .render_clear_frame([0.1, 0.2, 0.3, 1.0])
+                        .map_err(|error| error.to_string())?;
+                    if frame != WindowFrameResult::Presented {
+                        return Err(format!(
+                            "persistent window frame {frame_index} was not presented: {frame:?}"
+                        ));
+                    }
+                }
+                let window_id = window.id();
+                self.window_id = Some(window_id);
+                self.renderer = Some(renderer);
+                self.window = Some(window);
+                self.deadline = Some(Instant::now() + Duration::from_secs(5));
+                let window = self
+                    .window
+                    .as_ref()
+                    .ok_or_else(|| "native window was not retained".to_owned())?;
+                if let Some(actual) = window
+                    .request_inner_size(PhysicalSize::new(RESIZED_EXTENT[0], RESIZED_EXTENT[1]))
+                    && [actual.width, actual.height] != RESIZED_EXTENT
+                {
+                    return Err(format!(
+                        "window manager acknowledged unexpected resize: {}x{}",
+                        actual.width, actual.height
+                    ));
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    self.deadline
+                        .ok_or_else(|| "resize deadline was not set".to_owned())?,
+                ));
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.result = Some(Err(error));
+                event_loop.exit();
+            }
         }
 
         fn window_event(
             &mut self,
-            _event_loop: &ActiveEventLoop,
-            _window_id: winit::window::WindowId,
-            _event: winit::event::WindowEvent,
+            event_loop: &ActiveEventLoop,
+            window_id: WindowId,
+            event: WindowEvent,
         ) {
+            if self.window_id != Some(window_id) {
+                return;
+            }
+            if let WindowEvent::Resized(size) = event
+                && [size.width, size.height] == RESIZED_EXTENT
+            {
+                let result = self
+                    .window
+                    .as_ref()
+                    .ok_or_else(|| "native window was not retained".to_owned())
+                    .and_then(|window| {
+                        let renderer = self
+                            .renderer
+                            .as_mut()
+                            .ok_or_else(|| "window renderer was not retained".to_owned())?;
+                        finish_persistent_window_renderer_validation(
+                            renderer,
+                            RESIZED_EXTENT,
+                            window,
+                        )
+                    });
+                self.result = Some(result);
+                // The Vulkan surface borrows native window handles at the OS level.
+                // Destroy the renderer and swapchain before releasing the winit window.
+                drop(self.renderer.take());
+                drop(self.window.take());
+                event_loop.exit();
+            }
+        }
+
+        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.result = Some(Err(
+                    "timed out waiting for the native resize event".to_owned()
+                ));
+                event_loop.exit();
+            }
         }
     }
 
     let mut builder = EventLoop::builder();
     builder.with_wayland().with_any_thread(true);
     let event_loop = builder.build().expect("create Wayland event loop");
-    let mut application = TestApplication { result: None };
+    let mut application = TestApplication {
+        result: None,
+        window_id: None,
+        window: None,
+        renderer: None,
+        deadline: None,
+    };
     event_loop
         .run_app(&mut application)
         .expect("run Wayland presentation test application");
     application
         .result
-        .expect("application resumed and attempted Vulkan presentation")
+        .expect("application completed native resize validation")
         .expect("Vulkan swapchain presentation validation");
 }
 
@@ -352,25 +456,58 @@ fn run_swapchain_validation(window: &Window) -> Result<(), String> {
     }
 }
 
-fn run_persistent_window_renderer_validation(window: &Window) -> Result<(), String> {
-    let mut renderer = VulkanWindowRenderer::new(
-        window,
-        &VulkanConfig {
-            application_name: "Z Ideal persistent window validation".to_owned(),
-            enable_validation: true,
-        },
-        SwapchainConfig::default(),
-    )
-    .map_err(|error| error.to_string())?;
-    for frame_index in 0..3 {
-        let result = renderer
+fn finish_persistent_window_renderer_validation(
+    renderer: &mut VulkanWindowRenderer,
+    resized_extent: [u32; 2],
+    window: &Window,
+) -> Result<(), String> {
+    if [window.inner_size().width, window.inner_size().height] != resized_extent {
+        return Err("native window size did not match the delivered resize event".to_owned());
+    }
+    if renderer
+        .resize(resized_extent)
+        .map_err(|error| error.to_string())?
+        != WindowFrameResult::Recreated
+    {
+        return Err("nonzero native resize did not recreate swapchain resources".to_owned());
+    }
+    if renderer.drawable_extent() != resized_extent {
+        return Err("resized window renderer reported the wrong drawable extent".to_owned());
+    }
+    if renderer
+        .render_clear_frame([0.1, 0.2, 0.3, 1.0])
+        .map_err(|error| error.to_string())?
+        != WindowFrameResult::Presented
+    {
+        return Err("window renderer failed to present after native resize".to_owned());
+    }
+    if renderer.resize([0, 0]).map_err(|error| error.to_string())? != WindowFrameResult::Suspended {
+        return Err("zero-sized window resize did not suspend presentation".to_owned());
+    }
+    if renderer.drawable_extent() != [0, 0]
+        || renderer
             .render_clear_frame([0.1, 0.2, 0.3, 1.0])
-            .map_err(|error| error.to_string())?;
-        if result != WindowFrameResult::Presented {
-            return Err(format!(
-                "persistent window frame {frame_index} was not presented: {result:?}"
-            ));
-        }
+            .map_err(|error| error.to_string())?
+            != WindowFrameResult::Suspended
+    {
+        return Err("suspended window renderer attempted to present a frame".to_owned());
+    }
+    if renderer
+        .resize(resized_extent)
+        .map_err(|error| error.to_string())?
+        != WindowFrameResult::Recreated
+    {
+        return Err("restoring a suspended window did not recreate swapchain resources".to_owned());
+    }
+    if renderer.drawable_extent() != resized_extent {
+        return Err("restored window renderer reported the wrong drawable extent".to_owned());
+    }
+    if renderer
+        .render_clear_frame([0.1, 0.2, 0.3, 1.0])
+        .map_err(|error| error.to_string())?
+        != WindowFrameResult::Presented
+    {
+        return Err("restored window renderer failed to present".to_owned());
     }
     let messages = renderer
         .validation_messages()

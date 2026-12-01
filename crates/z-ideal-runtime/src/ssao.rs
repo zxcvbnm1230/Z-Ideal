@@ -234,14 +234,14 @@ pub enum VulkanSsaoRendererError {
 /// `record` dispatches 8x8 workgroups and transitions the output to SHADER_READ_ONLY_OPTIMAL
 /// for a subsequent fragment-shader consumer. Transition it back to GENERAL before reuse.
 pub struct VulkanSsaoRenderer<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanSsaoRenderer<'pipeline, 'layouts, 'device> {
     /// Creates the compute pipeline from the reflected SSAO shader interface.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, VulkanSsaoRendererError> {
         Ok(Self {

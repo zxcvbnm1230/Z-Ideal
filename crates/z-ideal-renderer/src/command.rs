@@ -22,7 +22,7 @@ impl CommandResource for VulkanFramebuffer<'_, '_, '_, '_> {}
 impl CommandResource for VulkanSwapchainFramebuffer<'_, '_, '_> {}
 impl CommandResource for VulkanGraphicsPipeline<'_, '_, '_> {}
 impl CommandResource for VulkanComputePipeline<'_, '_, '_> {}
-impl CommandResource for VulkanPipelineLayout<'_, '_> {}
+impl CommandResource for VulkanPipelineLayout {}
 impl CommandResource for VulkanBuffer<'_> {}
 impl CommandResource for VulkanImage<'_> {}
 
@@ -289,7 +289,7 @@ pub struct VulkanCommandBuffer<'pool, 'device> {
     current_render_pass: Option<vk::RenderPass>,
     current_render_pass_compatibility: Option<RenderPassCompatibility>,
     current_subpass: u32,
-    graphics_pipeline: Option<(vk::PipelineLayout, vk::RenderPass, u32)>,
+    graphics_pipeline: Option<(vk::PipelineLayout, u32)>,
     compute_pipeline_layout: Option<vk::PipelineLayout>,
     viewport_set: bool,
     scissor_set: bool,
@@ -661,11 +661,14 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     /// Binds a graphics pipeline compatible with the active render-pass subpass.
     pub fn bind_graphics_pipeline(
         &mut self,
-        pipeline: &'recording VulkanGraphicsPipeline<'_, '_, 'device>,
+        pipeline: &'recording VulkanGraphicsPipeline<'_, '_, '_>,
     ) -> Result<(), VulkanError> {
         self.buffer_mut().require_recording()?;
         if !queue_supports_graphics(self.buffer_mut().pool.queue_flags)
-            || !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), pipeline.device)
+            || !std::ptr::eq(
+                self.buffer_mut().pool.device.as_ref(),
+                pipeline.device.as_ref(),
+            )
             || self.buffer_mut().current_subpass != pipeline.subpass
         {
             return Err(VulkanError::PipelineShaderStageMismatch);
@@ -683,11 +686,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
                 pipeline.handle(),
             );
         }
-        self.buffer_mut().graphics_pipeline = Some((
-            pipeline.layout_handle,
-            pipeline.render_pass,
-            pipeline.subpass,
-        ));
+        self.buffer_mut().graphics_pipeline = Some((pipeline.layout_handle, pipeline.subpass));
         self.buffer_mut().viewport_set = false;
         self.buffer_mut().scissor_set = false;
         self.resources.push(pipeline);
@@ -702,7 +701,10 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         self.buffer_mut().require_recording()?;
         if !queue_supports_compute(self.buffer_mut().pool.queue_flags)
             || self.buffer_mut().current_render_pass.is_some()
-            || !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), pipeline.device)
+            || !std::ptr::eq(
+                self.buffer_mut().pool.device.as_ref(),
+                pipeline.device.as_ref(),
+            )
         {
             return Err(VulkanError::PipelineShaderStageMismatch);
         }
@@ -875,7 +877,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     pub fn bind_descriptor_sets(
         &mut self,
         bind_point: vk::PipelineBindPoint,
-        layout: &'recording VulkanPipelineLayout<'_, 'device>,
+        layout: &'recording VulkanPipelineLayout,
         first_set: u32,
         leases: &[DescriptorSetLeaseRef<'recording>],
         dynamic_offsets: &[u32],
@@ -893,7 +895,10 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
             _ => false,
         };
         if !queue_supports_bind_point
-            || !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), layout.device)
+            || !std::ptr::eq(
+                self.buffer_mut().pool.device.as_ref(),
+                layout.device.as_ref(),
+            )
             || leases.is_empty()
             || first_set
                 .checked_add(lease_count)
@@ -1596,7 +1601,7 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
     pub fn push_constants(
         &mut self,
         bind_point: vk::PipelineBindPoint,
-        layout: &'recording VulkanPipelineLayout<'_, 'device>,
+        layout: &'recording VulkanPipelineLayout,
         stages: vk::ShaderStageFlags,
         offset: u32,
         data: &[u8],
@@ -1611,8 +1616,10 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
         let end = offset
             .checked_add(size)
             .ok_or(VulkanError::InvalidPushConstantWrite)?;
-        if !std::ptr::eq(self.buffer_mut().pool.device.as_ref(), layout.device)
-            || expected_layout != Some(layout.handle())
+        if !std::ptr::eq(
+            self.buffer_mut().pool.device.as_ref(),
+            layout.device.as_ref(),
+        ) || expected_layout != Some(layout.handle())
             || !queue_supports_shader_stages(self.buffer_mut().pool.queue_flags, stages)
             || !offset.is_multiple_of(4)
             || size == 0

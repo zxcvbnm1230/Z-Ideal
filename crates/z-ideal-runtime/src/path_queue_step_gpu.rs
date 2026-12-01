@@ -83,14 +83,14 @@ fn buffer_handles_are_distinct(handles: [u64; 7]) -> bool {
 /// Invalid numeric input writes an alpha=-1 sentinel to both output vec4 arrays
 /// so a later readback/validation stage can report the failure.
 pub struct VulkanPathQueueStep<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanPathQueueStep<'pipeline, 'layouts, 'device> {
     /// Creates a compute pipeline for the seven-storage-buffer contract.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathQueueStepError> {
         Ok(Self {
@@ -136,7 +136,7 @@ impl<'pipeline, 'layouts, 'device> VulkanPathQueueStep<'pipeline, 'layouts, 'dev
     /// Records a queue advance using the persistent resource bundle and selected ping-pong slot.
     ///
     /// `descriptor_lease` must be produced by
-    /// [`VulkanPathQueueStepDescriptorSet::write_for_parity`]. Its parity tag is
+    /// `VulkanPathQueueStepDescriptorSet::write_for_parity`. Its parity tag is
     /// checked against `current_slot` before any command is recorded. The path count must match the resource bundle exactly,
     /// ensuring every fixed-index record participates in the dispatch.
     pub fn record_for_parity<'recording, 'pool>(

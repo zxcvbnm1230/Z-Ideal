@@ -411,14 +411,14 @@ fn upload_bvh_buffers<'device>(
 
 /// Reusable Vulkan compute pipeline for nearest-hit traversal of a flattened BVH.
 pub struct VulkanBvhRayQueryRenderer<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanBvhRayQueryRenderer<'pipeline, 'layouts, 'device> {
     /// Creates the compute pipeline after validating the shader/layout interface.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, BvhRayQueryError> {
         Ok(Self {

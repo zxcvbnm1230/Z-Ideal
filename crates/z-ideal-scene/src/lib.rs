@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod audio;
 mod commands;
 mod component;
 mod entity;
@@ -12,6 +13,7 @@ mod scene_document;
 mod schedule;
 mod world;
 
+pub use audio::{AudioEmitter, AudioListener};
 pub use commands::{
     CommandError, CommandResults, Commands, EntityTarget, PendingEntity, PendingPrefab,
 };

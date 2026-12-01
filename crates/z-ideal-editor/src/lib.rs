@@ -10,6 +10,12 @@ use std::{
 };
 use thiserror::Error;
 mod history;
+pub mod transform_gizmo;
+
+pub use transform_gizmo::{
+    TransformGizmoError, TransformGizmoSpace, entity_world_rotation, rotate_entity, scale_entity,
+    translate_entity,
+};
 
 pub use history::{
     DEFAULT_SCENE_HISTORY_BYTES, DEFAULT_SCENE_HISTORY_ENTRIES, SceneHistory, SceneHistoryError,
@@ -273,6 +279,8 @@ pub enum EditorPlaySessionError {
     #[error(transparent)]
     Package(#[from] RuntimeScriptPackageError),
     #[error(transparent)]
+    AudioPackage(#[from] z_ideal_runtime::RuntimeAudioPackageError),
+    #[error(transparent)]
     SceneDocument(#[from] SceneError),
 }
 
@@ -441,6 +449,19 @@ impl EditorPlaySession {
         Ok(Some(generation))
     }
 
+    /// Mounts a verified cooked audio package using an explicitly initialized device.
+    ///
+    /// Every clip is decoded before the active runtime audio system is replaced.
+    /// A failed package verification or decode leaves the previous audio system
+    /// installed. Device creation remains the caller's responsibility.
+    pub fn mount_audio_package(
+        &mut self,
+        package: &z_ideal_runtime::RuntimeAudioPackage,
+        engine: z_ideal_audio::AudioEngine,
+    ) -> Result<usize, EditorPlaySessionError> {
+        Ok(self.simulation.mount_audio_package(package, engine)?)
+    }
+
     /// Advances the runtime and appends script diagnostics to bounded history.
     pub fn advance(
         &mut self,
@@ -562,6 +583,99 @@ mod tests {
         let mut diagnostics = host.update_all(&mut world, 0.016);
         assert_eq!(diagnostics.len(), 1);
         diagnostics.remove(0)
+    }
+
+    fn pcm16_wav(samples: &[i16]) -> Vec<u8> {
+        let data_bytes = std::mem::size_of_val(samples) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&96_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for sample in samples {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        wav
+    }
+
+    #[test]
+    fn play_session_mounts_cooked_audio_package_for_scene_emitters() {
+        let tree = TestTree::new();
+        let scripts = tree.0.join("scripts");
+        let audio_source = tree.0.join("audio-source");
+        let cooked = tree.0.join("audio-cooked");
+        fs::create_dir_all(&scripts).expect("scripts directory");
+        fs::create_dir_all(audio_source.join("audio")).expect("audio directory");
+        fs::write(
+            audio_source.join("audio/ambience.wav"),
+            pcm16_wav(&[800; 64]),
+        )
+        .expect("write audio source");
+        z_ideal_assets::AudioBuildPipeline
+            .cook(&audio_source, &cooked)
+            .expect("cook audio package");
+        let package = z_ideal_runtime::RuntimeAudioPackage::open_cooked(&cooked)
+            .expect("verify cooked package");
+        let mut session = EditorPlaySession::new(
+            RuntimeSimulationConfig::default(),
+            &scripts,
+            tree.0.join("script-output"),
+            Duration::ZERO,
+        )
+        .expect("play session");
+        let listener = session
+            .simulation_mut()
+            .world_mut()
+            .spawn()
+            .expect("spawn listener");
+        session
+            .simulation_mut()
+            .world_mut()
+            .insert(listener, z_ideal_scene::AudioListener::default())
+            .expect("insert listener");
+        let listener = session
+            .simulation_mut()
+            .world_mut()
+            .spawn()
+            .expect("spawn listener");
+        session
+            .simulation_mut()
+            .world_mut()
+            .insert(listener, z_ideal_scene::AudioListener::default())
+            .expect("insert listener");
+        let entity = session
+            .simulation_mut()
+            .world_mut()
+            .spawn()
+            .expect("spawn emitter");
+        session
+            .simulation_mut()
+            .world_mut()
+            .insert(
+                entity,
+                z_ideal_scene::AudioEmitter::new("audio/ambience.wav").expect("emitter"),
+            )
+            .expect("insert emitter");
+        assert_eq!(
+            session
+                .mount_audio_package(
+                    &package,
+                    z_ideal_audio::AudioEngine::open_null().expect("null engine"),
+                )
+                .expect("mount package"),
+            1
+        );
+        session.advance(Duration::ZERO).expect("advance");
+        assert_eq!(session.simulation().audio_active_voice_count(), 1);
+        let _ = session.shutdown();
     }
 
     #[test]

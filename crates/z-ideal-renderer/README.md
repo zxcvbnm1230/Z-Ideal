@@ -30,7 +30,54 @@ Unsupported depth formats fail explicitly during image/framebuffer creation.
 
 `WindowFrameRecorder` and `render_frame_with` let a higher-level runtime record
 resource barriers and scene draws into the actual acquired swapchain framebuffer.
-The callback runs inside the renderer-owned color+depth pass, and submission is
+`VulkanGraphicsPipeline` owns its compiled pipeline independently of the shader
+module and render-pass wrapper used at creation. It retains its pipeline layout
+and a validated render-pass compatibility signature, allowing the shader modules
+and temporary creation pass to be destroyed and the pipeline to be bound inside a
+distinct compatible pass after swapchain recreation. `VulkanPipelineLayout::new_owned`
+retains shared device ownership and copies descriptor-layout handles/signatures, so
+an application can share the layout with persistent graphics pipelines without a
+self-referential owner. The source descriptor-set layouts must remain alive for the
+lifetime of descriptor sets allocated from them. `VulkanPipelineLayout` itself is
+device-owned and no longer carries Rust borrows of those source layout wrappers. `VulkanSceneRenderer::new_owned_with_cache`
+retains the shared layout and all four glTF material variants; its compatibility
+query lets the runtime reuse those pipelines across extent-only swapchain recreation
+and rebuild them if attachment compatibility changes. The packaged PBR runtime now
+creates the shared pipeline layout once and lazily creates/caches the four actual
+`VkPipeline` objects on first render; extent-only resizes reuse them, while a changed
+attachment compatibility signature causes a rebuild. Material and scene uniform buffers
+are retained across frames (material buffers are keyed by asset URI/material index). The
+descriptor pool and layouts are retained, while each frame allocates fresh owned sets and
+keeps descriptor resource leases alive through its submission fence. Descriptor-set layouts can also be created with
+shared device ownership via `VulkanDescriptorSetLayout::new_owned`; the packaged PBR
+environment retains its material and scene layouts across frames.
+The runtime also supplies a persistent device pipeline cache to amortize repeated
+pipeline compilation.
+`VulkanDescriptorPool::new_owned` creates a descriptor pool with shared device
+ownership. `VulkanDescriptorPool::allocate_set_owned`, available on an `Arc`-owned
+static pool and layout, returns a `VulkanDescriptorSetOwned` that retains both owners
+until the set is dropped. The owned wrapper exposes descriptor writes and read-only
+layout/handle access without exposing mutable access to its internal borrowed wrapper. The borrowed `allocate_set` API remains available. Pool reset
+requires exclusive access to the pool and caller-proven GPU completion; owned sets keep
+the pool shared and therefore prevent reset while they remain alive. Descriptor resource
+leases still retain the exact buffers, image views, and samplers through submission
+completion.
+
+The packaged PBR environment retains its descriptor pool and layouts. It allocates
+owned scene/material descriptor sets for each frame, then drops those sets only after
+the synchronous submission fence has completed. The next frame may reset and reuse the
+pool after the frame-owned set wrappers are gone. Pool capacity grows when the maximum
+concurrent material count increases. This establishes safe owned-set lifetimes and
+post-fence pool reuse; descriptor sets are not cached across packaged-runtime frames.
+
+`VulkanPipelineCache` is a device-owned `VkPipelineCache` that can be reused across
+pipeline creation calls; `VulkanGraphicsPipeline::new_with_cache` and
+`VulkanSceneRenderer::new_with_cache` accept it explicitly. Cache data can be queried, loaded, and atomically saved by callers. Vulkan
+validates implementation-defined cache data when it is loaded; applications should
+still scope files to the intended device/driver and treat rejected data as a cache
+miss. The cache does not retain `VkPipeline` objects or replace application-level
+pipeline/layout/descriptor caches. Cache access must be externally synchronized if pipelines are created from
+multiple threads. The callback runs inside the renderer-owned color+depth pass, and submission is
 waited before returning. `device_owner` provides shared device ownership, while
 `drawable_extent` reports the current pixel extent (zero while suspended) and
 `create_compatible_scene_render_pass` creates a render-pass-compatible pass so
@@ -43,7 +90,8 @@ and preserve attachments do not affect that compatibility check. `render_clear_f
 remains the explicit clear-only convenience path.
 
 `VulkanImage::new_owned`, `VulkanSampler::new_owned`, and
-`VulkanTexture2D::{new_owned,from_import_owned,from_hdr_environment_owned}`
+`VulkanShaderModule::new_owned` retain an `Arc` owner of the logical device for
+long-lived GPU resources. `VulkanTexture2D::{new_owned,from_import_owned,from_hdr_environment_owned}`
 retain an `Arc` owner of the logical device and return resources that can be stored
 in application-owned caches without borrowing the renderer. The ordinary constructors
 remain available with their existing borrow-scoped types. Owned texture uploads accept
@@ -55,6 +103,29 @@ resource leases retain the exact buffer, image-view, and sampler objects they re
 layouts so higher-level coordinators can validate resource declarations without
 extending raw-handle lifetimes. These accessors are valid only while the lease remains
 alive; they do not perform synchronization or layout transitions.
+
+## CPU-backed viewport readback
+
+`VulkanOffscreenTarget` owns a single-sample RGBA8 color image, D32 depth image,
+render pass, host-visible transfer buffer, and reusable command pool/buffer. Its
+synchronous `render_clear_and_readback` path records the clear, image-to-buffer
+copy, transfer-to-host barrier, queue submission, and fence wait before returning
+owned tightly packed `ViewportPixels`. Dimensions are non-zero and the RGBA8
+allocation is capped at 256 MiB. The returned bytes are row-major in Vulkan image
+row order; callers own display encoding and vertical-orientation policy. This
+provides a backend-neutral CPU upload boundary for UI renderers such as eframe's
+OpenGL backend without creating a Vulkan swapchain for the UI window.
+
+The `render_with` callback records caller-owned scene commands inside the
+offscreen color/depth pass before the target performs the transfer/readback. The
+runtime's packaged PBR recorder uses this path to draw imported glTF scenes with
+the same material descriptors and four pipeline variants as window rendering.
+The editor owns a headless Vulkan device and persistent PBR/material/mesh
+resources, then uploads the returned pixels into its eframe egui texture; the
+native editor window remains OpenGL and has no Vulkan surface or swapchain.
+Deterministic clear/readback and imported-scene PBR pixel tests run on Vulkan
+hosts. The synchronous fence wait is a correctness baseline; asynchronous
+readback/frame pipelining remains outstanding.
 
 ## Path-tracing acceleration foundation
 

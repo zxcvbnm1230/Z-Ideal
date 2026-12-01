@@ -301,7 +301,7 @@ pub struct VulkanPathTracePipelines<'pipeline, 'layouts, 'device> {
 impl<'pipeline, 'layouts, 'device> VulkanPathTracePipelines<'pipeline, 'layouts, 'device> {
     /// Creates and retains one compute pipeline for each stage in stable stage order.
     pub fn new(
-        layouts: &'pipeline [VulkanPipelineLayout<'layouts, 'device>; PATH_TRACE_STAGE_COUNT],
+        layouts: &'pipeline [VulkanPipelineLayout; PATH_TRACE_STAGE_COUNT],
         shaders: &'pipeline [VulkanShaderModule<'device>; PATH_TRACE_STAGE_COUNT],
     ) -> Result<Self, PathTracePipelineBuildError> {
         let mut pipelines = Vec::new();

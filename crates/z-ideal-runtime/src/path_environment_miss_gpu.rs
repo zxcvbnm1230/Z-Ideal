@@ -81,14 +81,14 @@ pub fn encode_path_environment_pixels(
 
 /// Reusable Vulkan compute pipeline for evaluating environment radiance on misses.
 pub struct VulkanPathEnvironmentMiss<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanPathEnvironmentMiss<'pipeline, 'layouts, 'device> {
     /// Creates the compute pipeline for four storage-buffer bindings.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathEnvironmentMissError> {
         Ok(Self {

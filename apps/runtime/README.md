@@ -36,13 +36,17 @@ textures for absent glTF material slots.
 The runtime creates a persistent Vulkan presentation context, swapchain, frame
 scheduler and color/depth render pass for its native window. On the first acquired
 frame, all unique cached material textures are uploaded outside the render pass.
-Subsequent frames extract the current ECS camera/mesh state, build material and scene
-descriptor sets, create the four fixed-function PBR variants against a swapchain-
-compatible pass, and invoke render_vulkan_scene_frame to record indexed glTF PBR
-draws into the acquired swapchain framebuffer. The frame submission waits for its
-fence before scoped descriptor, shader and pipeline resources are released; immutable
-environment cubes remain owned by the runtime until renderer teardown. Resize,
-zero-sized/minimized windows, out-of-date acquisition and
+Subsequent frames extract the current ECS camera/mesh state, allocate and write frame-local
+material and scene descriptor sets, create the four fixed-function PBR variants against a
+swapchain-compatible pass when needed, and invoke render_vulkan_scene_frame to record
+indexed glTF PBR draws into the acquired swapchain framebuffer. The descriptor-set
+wrappers own shared references to their pool and layouts. Each frame allocates its own
+material and scene sets from the retained pool. Descriptor-resource leases retain the
+referenced buffers, image views, and samplers through the synchronous submission fence;
+frame-owned sets are dropped after completion, before the next pool reset. Pool growth
+replaces the pool when concurrent material capacity increases. Descriptor sets are not
+cached across packaged-runtime frames. Immutable environment cubes remain owned by the
+runtime until renderer teardown. Resize, zero-sized/minimized windows, out-of-date acquisition and
 suboptimal presentation are handled by the window renderer.
 
 The packaged path currently uses a built-in neutral studio HDRI for diffuse/specular
@@ -53,11 +57,25 @@ connected to this app path. Material textures, uploaded scene meshes, the GPU ir
 and the neutral shadow/AO images and samplers are persistent. All environment and
 neutral-target image uploads/initialization happen once during runtime renderer
 initialization. Shader compilation and CPU IBL convolution are cached process-wide.
-Neutral-target views, descriptor sets, shader modules, pipeline layout and four PBR
-pipelines are still created in the per-frame scope. This remains a correctness-first
-integration slice, not the final performance/ownership architecture; persistent
-owned pipeline/layout/descriptor resources are the next rendering milestone. Set Z_IDEAL_VULKAN_VALIDATION=1 to enable Khronos validation
+Neutral-target and environment cube views, descriptor sets, and descriptor-resource
+leases remain frame-scoped; leases are released only after the synchronous submission
+fence completes. Shader modules, pipeline layout, descriptor pool/layouts and four PBR
+pipelines are retained by the packaged PBR environment. Set Z_IDEAL_VULKAN_VALIDATION=1 to enable Khronos validation
 for the packaged runtime. The first PBR frame logs its indexed draw count and
 reports any validation-layer messages.
+
+Runtime audio can be enabled by explicitly installing an AudioEngine on
+RuntimeSimulation. RuntimeAudioPackage::open_cooked verifies a versioned
+audio-manifest.json and every source fingerprint before exposing the package;
+load_clip rechecks the selected source before bounded miniaudio decoding.
+AudioBuildPipeline and the editor executable's cook-audio command create these
+packages from WAV, MP3, FLAC, and OGG source files. RuntimeAudioPackage::open
+also retains directory discovery for development packages without a manifest.
+AudioEmitter components synchronize to non-spatial voices on frame advancement.
+Package cooking rejects symlinks and bounds filesystem entries (65,536), files
+(16,384), nesting depth (128), each encoded file (64 MiB), and aggregate
+encoded sources (512 MiB). The FNV-1a fingerprint detects accidental changes;
+it is not cryptographic authentication. The executable does not automatically
+mount an audio package; the host application must call the runtime API.
 
 The editor's Vulkan scene viewport is not integrated yet.

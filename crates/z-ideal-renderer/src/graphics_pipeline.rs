@@ -54,32 +54,84 @@ impl Default for GraphicsPipelineConfig {
     }
 }
 
-/// Owns a graphics pipeline and retains its layout, shader modules, and render pass.
+/// Owns a graphics pipeline and retains its pipeline layout.
+///
+/// Shader modules and the creation render pass are needed only while Vulkan creates
+/// the pipeline. The wrapper stores the render-pass compatibility signature, not a
+/// borrow of the render-pass object, so a compatible replacement pass can be used
+/// after swapchain recreation. The pipeline layout remains borrowed because command
+/// recording uses its descriptor and push-constant contract.
+enum PipelineLayoutOwner<'pipeline> {
+    Borrowed(&'pipeline VulkanPipelineLayout),
+    Owned(std::sync::Arc<VulkanPipelineLayout>),
+}
+
 pub struct VulkanGraphicsPipeline<'pipeline, 'layouts, 'device> {
-    pub(super) device: &'device VulkanDevice,
+    pub(super) device: std::sync::Arc<VulkanDevice>,
     handle: vk::Pipeline,
     pub(super) layout_handle: vk::PipelineLayout,
-    pub(super) render_pass: vk::RenderPass,
     pub(super) render_pass_compatibility: crate::render_pass::RenderPassCompatibility,
     pub(super) subpass: u32,
-    _layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
-    _vertex_shader: &'pipeline VulkanShaderModule<'device>,
-    _fragment_shader: &'pipeline VulkanShaderModule<'device>,
-    _render_pass: &'pipeline VulkanRenderPass,
+    _layout: PipelineLayoutOwner<'pipeline>,
+    _lifetimes: std::marker::PhantomData<(&'layouts (), &'device ())>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanGraphicsPipeline<'pipeline, 'layouts, 'device> {
     /// Creates a graphics pipeline after validating shader interfaces and fixed-function state.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
-        vertex_shader: &'pipeline VulkanShaderModule<'device>,
-        fragment_shader: &'pipeline VulkanShaderModule<'device>,
-        render_pass: &'pipeline VulkanRenderPass,
+        layout: &'pipeline VulkanPipelineLayout,
+        vertex_shader: &VulkanShaderModule<'device>,
+        fragment_shader: &VulkanShaderModule<'device>,
+        render_pass: &VulkanRenderPass,
         config: &GraphicsPipelineConfig,
     ) -> Result<Self, VulkanError> {
-        if !std::ptr::eq(layout.device, vertex_shader.device)
-            || !std::ptr::eq(layout.device, fragment_shader.device)
-            || !std::ptr::eq(layout.device, render_pass.device.as_ref())
+        Self::create_with_cache(
+            vertex_shader,
+            fragment_shader,
+            render_pass,
+            vk::PipelineCache::null(),
+            PipelineLayoutOwner::Borrowed(layout),
+            config,
+        )
+    }
+
+    /// Creates a graphics pipeline using a caller-owned persistent Vulkan pipeline cache.
+    pub fn new_with_cache(
+        layout: &'pipeline VulkanPipelineLayout,
+        vertex_shader: &VulkanShaderModule<'device>,
+        fragment_shader: &VulkanShaderModule<'device>,
+        render_pass: &VulkanRenderPass,
+        cache: &crate::VulkanPipelineCache,
+        config: &GraphicsPipelineConfig,
+    ) -> Result<Self, VulkanError> {
+        if !cache.belongs_to(layout.device.as_ref()) {
+            return Err(VulkanError::ShaderModuleDeviceMismatch);
+        }
+        Self::create_with_cache(
+            vertex_shader,
+            fragment_shader,
+            render_pass,
+            cache.handle(),
+            PipelineLayoutOwner::Borrowed(layout),
+            config,
+        )
+    }
+
+    fn create_with_cache(
+        vertex_shader: &VulkanShaderModule<'device>,
+        fragment_shader: &VulkanShaderModule<'device>,
+        render_pass: &VulkanRenderPass,
+        cache: vk::PipelineCache,
+        layout_owner: PipelineLayoutOwner<'pipeline>,
+        config: &GraphicsPipelineConfig,
+    ) -> Result<Self, VulkanError> {
+        let layout = match &layout_owner {
+            PipelineLayoutOwner::Borrowed(layout) => *layout,
+            PipelineLayoutOwner::Owned(layout) => layout.as_ref(),
+        };
+        if !std::ptr::eq(layout.device.as_ref(), vertex_shader.device.as_ref())
+            || !std::ptr::eq(layout.device.as_ref(), fragment_shader.device.as_ref())
+            || !std::ptr::eq(layout.device.as_ref(), render_pass.device.as_ref())
         {
             return Err(VulkanError::ShaderModuleDeviceMismatch);
         }
@@ -164,14 +216,14 @@ impl<'pipeline, 'layouts, 'device> VulkanGraphicsPipeline<'pipeline, 'layouts, '
             .base_pipeline_handle(vk::Pipeline::null())
             .base_pipeline_index(-1);
 
-        // SAFETY: All pipeline state arrays remain alive through creation. The
-        // wrapper retains the layout, shaders, render pass, and device afterward.
+        // SAFETY: All pipeline state arrays and creation objects remain alive
+        // through the Vulkan call. The returned pipeline retains the device and
+        // layout; shader modules and the render pass may be destroyed afterward.
         let handle = match unsafe {
-            layout.device.handle.create_graphics_pipelines(
-                vk::PipelineCache::null(),
-                &[create_info],
-                None,
-            )
+            layout
+                .device
+                .handle
+                .create_graphics_pipelines(cache, &[create_info], None)
         } {
             Ok(mut pipelines) => pipelines.pop().ok_or(VulkanError::Api {
                 operation: "create Vulkan graphics pipeline",
@@ -191,16 +243,13 @@ impl<'pipeline, 'layouts, 'device> VulkanGraphicsPipeline<'pipeline, 'layouts, '
         };
 
         Ok(Self {
-            device: layout.device,
+            device: layout.device.clone(),
             handle,
             layout_handle: layout.handle(),
-            render_pass: render_pass.handle(),
             render_pass_compatibility: render_pass.compatibility().clone(),
             subpass: config.subpass,
-            _layout: layout,
-            _vertex_shader: vertex_shader,
-            _fragment_shader: fragment_shader,
-            _render_pass: render_pass,
+            _layout: layout_owner,
+            _lifetimes: std::marker::PhantomData,
         })
     }
 
@@ -208,6 +257,36 @@ impl<'pipeline, 'layouts, 'device> VulkanGraphicsPipeline<'pipeline, 'layouts, '
     #[must_use]
     pub const fn handle(&self) -> vk::Pipeline {
         self.handle
+    }
+
+    /// Reports whether this pipeline can be bound inside the supplied render pass.
+    #[must_use]
+    pub fn is_compatible_with(&self, render_pass: &VulkanRenderPass) -> bool {
+        self.render_pass_compatibility == *render_pass.compatibility()
+    }
+}
+
+impl VulkanGraphicsPipeline<'static, 'static, 'static> {
+    /// Creates a graphics pipeline while retaining shared ownership of its pipeline layout.
+    pub fn new_owned_with_cache(
+        layout: std::sync::Arc<VulkanPipelineLayout>,
+        vertex_shader: &VulkanShaderModule<'static>,
+        fragment_shader: &VulkanShaderModule<'static>,
+        render_pass: &VulkanRenderPass,
+        cache: &crate::VulkanPipelineCache,
+        config: &GraphicsPipelineConfig,
+    ) -> Result<VulkanGraphicsPipeline<'static, 'static, 'static>, VulkanError> {
+        if !cache.belongs_to(layout.device.as_ref()) {
+            return Err(VulkanError::ShaderModuleDeviceMismatch);
+        }
+        Self::create_with_cache(
+            vertex_shader,
+            fragment_shader,
+            render_pass,
+            cache.handle(),
+            PipelineLayoutOwner::Owned(layout),
+            config,
+        )
     }
 }
 

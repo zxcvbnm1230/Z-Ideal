@@ -206,14 +206,14 @@ pub fn decode_secondary_bounce(
 
 /// Reusable Vulkan compute pipeline for generating secondary BSDF rays.
 pub struct VulkanSecondaryBounceRenderer<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanSecondaryBounceRenderer<'pipeline, 'layouts, 'device> {
     /// Creates the compute pipeline for seven storage-buffer bindings.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, SecondaryBounceError> {
         Ok(Self {

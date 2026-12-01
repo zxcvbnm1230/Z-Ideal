@@ -93,14 +93,14 @@ pub fn evaluate_path_russian_roulette(
 
 /// Reusable Vulkan compute pipeline for applying roulette to a path queue.
 pub struct VulkanPathRoulette<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanPathRoulette<'pipeline, 'layouts, 'device> {
     /// Creates the compute pipeline for seven storage-buffer bindings.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathRouletteError> {
         Ok(Self {

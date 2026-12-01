@@ -7,3 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+miniaudio.workspace = true
+thiserror.workspace = true
+z-ideal-assets = { path = "../z-ideal-assets" }

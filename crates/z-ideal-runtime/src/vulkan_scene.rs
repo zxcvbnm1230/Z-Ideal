@@ -255,7 +255,7 @@ impl VulkanSceneMeshes {
         &'recording self,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        layout: &'recording VulkanPipelineLayout<'_, 'device>,
+        layout: &'recording VulkanPipelineLayout,
     ) -> Result<usize, VulkanSceneMeshesError> {
         self.record_draws_with_materials(snapshot, recording, layout, |_, _, _| Ok(()))
     }
@@ -268,7 +268,7 @@ impl VulkanSceneMeshes {
         &'recording self,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        layout: &'recording VulkanPipelineLayout<'_, 'device>,
+        layout: &'recording VulkanPipelineLayout,
     ) -> Result<usize, VulkanSceneMeshesError> {
         let view_projection = snapshot.projection * snapshot.view;
         if !view_projection.is_finite() {
@@ -317,14 +317,14 @@ impl VulkanSceneMeshes {
         &'recording self,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        layout: &'recording VulkanPipelineLayout<'_, 'device>,
+        layout: &'recording VulkanPipelineLayout,
         mut bind_material: F,
     ) -> Result<usize, VulkanSceneMeshesError>
     where
         F: FnMut(
             Option<&'recording ImportedMaterial>,
             &mut CommandBufferRecording<'recording, 'pool, 'device>,
-            &'recording VulkanPipelineLayout<'_, 'device>,
+            &'recording VulkanPipelineLayout,
         ) -> Result<(), VulkanError>,
     {
         let view_projection = snapshot.projection * snapshot.view;
@@ -385,18 +385,18 @@ impl VulkanSceneMeshes {
     /// and imported material; blended draws remain back-to-front by transformed object
     /// origin. This is an object-origin approximation; intersecting transparent geometry
     /// may need application-specific sorting.
-    pub fn record_pbr_draws_with_materials<'device, 'recording, 'pool, 'layouts, F>(
+    pub fn record_pbr_draws_with_materials<'device, 'recording, 'pool, F>(
         &'recording self,
         snapshot: &RenderSceneSnapshot,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        layout: &'recording VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'recording VulkanPipelineLayout,
         bind_material: F,
     ) -> Result<usize, VulkanSceneMeshesError>
     where
         F: FnMut(
             Option<&'recording ImportedMaterial>,
             &mut CommandBufferRecording<'recording, 'pool, 'device>,
-            &'recording VulkanPipelineLayout<'layouts, 'device>,
+            &'recording VulkanPipelineLayout,
         ) -> Result<(), VulkanError>,
     {
         let queue = self.build_pbr_render_queue(snapshot)?;
@@ -407,18 +407,18 @@ impl VulkanSceneMeshes {
     ///
     /// Material references are resolved only at backend recording time. The callback
     /// runs for every primitive so per-instance material overrides remain possible.
-    pub fn record_pbr_draw_queue<'device, 'recording, 'pool, 'layouts, F>(
+    pub fn record_pbr_draw_queue<'device, 'recording, 'pool, F>(
         &'recording self,
         queue: &PbrSceneRenderQueue,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        layout: &'recording VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'recording VulkanPipelineLayout,
         mut bind_material: F,
     ) -> Result<usize, VulkanSceneMeshesError>
     where
         F: FnMut(
             Option<&'recording ImportedMaterial>,
             &mut CommandBufferRecording<'recording, 'pool, 'device>,
-            &'recording VulkanPipelineLayout<'layouts, 'device>,
+            &'recording VulkanPipelineLayout,
         ) -> Result<(), VulkanError>,
     {
         let mut draw_count = 0;

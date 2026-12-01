@@ -1,14 +1,29 @@
-//! Asset identity, metadata, dependency tracking, caching, and typed source importers.
+//! Asset identity, metadata, dependency tracking, caching, change detection, and importers.
 #![forbid(unsafe_code)]
+mod audio_build;
 mod cache;
 mod catalog;
+mod change_tracker;
 mod gltf_import;
 mod hdri;
 mod identity;
 mod script;
 mod script_build;
+pub use audio_build::{
+    AUDIO_BUILD_MANIFEST_FILE, AUDIO_BUILD_MANIFEST_VERSION, AUDIO_IMPORTER_ID, AudioAsset,
+    AudioBuildError, AudioBuildManifest, AudioBuildPipeline, AudioImporter, CookedAudioEntry,
+    MAX_AUDIO_MANIFEST_BYTES, MAX_AUDIO_PACKAGE_FILES, MAX_AUDIO_PACKAGE_SOURCE_BYTES,
+    MAX_AUDIO_SOURCE_BYTES,
+};
 pub use cache::{AssetCache, AssetCacheError, AssetHandle};
-pub use catalog::{ASSET_METADATA_SCHEMA_VERSION, AssetCatalog, AssetCatalogError, AssetMetadata};
+pub use catalog::{
+    ASSET_CATALOG_SCHEMA_VERSION, ASSET_METADATA_SCHEMA_VERSION, AssetCatalog, AssetCatalogError,
+    AssetMetadata, MAX_ASSET_CATALOG_BYTES,
+};
+pub use change_tracker::{
+    AssetChange, AssetChangeKind, AssetChangeLimits, AssetChangeTracker, AssetChangeTrackerError,
+    AssetFingerprint,
+};
 pub use gltf_import::{
     GltfImport, GltfImportError, GltfImportOptions, GltfImporter, ImagePixelFormat, ImportedImage,
     ImportedMaterial, ImportedMesh, ImportedNode, ImportedPrimitive, ImportedScene,
