@@ -6196,9 +6196,17 @@ mod tests {
             saved_path.is_file(),
             "save should persist the authored scene"
         );
+        let canonical_saved_path =
+            fs::canonicalize(&saved_path).expect("saved scene path canonicalizes");
+        let canonical_current_path = app
+            .current_scene_path
+            .as_deref()
+            .map(fs::canonicalize)
+            .transpose()
+            .expect("current scene path canonicalizes");
         assert_eq!(
-            app.current_scene_path.as_deref(),
-            Some(saved_path.as_path())
+            canonical_current_path.as_deref(),
+            Some(canonical_saved_path.as_path())
         );
 
         app.start_play();
