@@ -95,8 +95,8 @@ passes on the local Vulkan ICD with validation enabled. Readback is synchronous
 and UI-thread-bound, so asynchronous frame pipelining and interactive visual
 inspection remain. The Assets panel supports filename search and type filters in
 addition to scene opening, glTF import, and audio registration. Windows/macOS CI
-workflow changes remain local/unpublished; remote runner results and
-physical-device output checks are pending.
+workflow is published; remote runner results and physical-device output checks
+are pending.
 
 **Exit gate:** editor authoring and PBR viewport pixel tests; stable play/stop state restoration; passing Windows/macOS native audio CI; and interactive physical-device audio output checks.
 

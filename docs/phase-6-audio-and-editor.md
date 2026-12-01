@@ -150,7 +150,7 @@ and live scene-instance reconciliation remain outstanding.
   explicitly run on the local PipeWire/ALSA output and passed (device open,
   voice start/stop, and shutdown; 150 ms test tone). This verifies the Linux
   device lifecycle; physical audibility still requires a listener's confirmation.
-  Windows/macOS native jobs remain pending publication and remote execution.
+  The native-platform workflow is published; Windows/macOS runner results are pending.
 - runtime audio package discovery, symlink rejection, encoded-size limits,
   cooked-manifest verification, packaged-clip-to-scene-playback, and
   transactional package-replacement tests: 6 passed.
@@ -197,9 +197,9 @@ and live scene-instance reconciliation remain outstanding.
   Ubuntu rustdoc rejected two malformed intra-doc links. The current worktree
   fixes the path assertion by comparing canonical paths and changes the two
   references to code spans. The new `native-platform-validation.yml` workflow
-  adds Windows 2025 and macOS 15 Intel audio-device smoke tests, but it is still
-  local/unpublished and has no remote results yet. Interactive speaker checks
-  remain manual. Runtime package discovery/loading, versioned manifest cooking,
+  adds Windows 2025 and macOS 15 Intel audio-device smoke tests; remote runner
+  results are pending. Interactive speaker checks remain manual. Runtime package
+  discovery/loading, versioned manifest cooking,
   and verified source loading are implemented. The editor Assets panel
   discovers WAV, MP3, FLAC, and OGG files, registers metadata in
   `.z-ideal/asset-catalog.json`, and opens `.zscene` project assets through the
@@ -265,4 +265,5 @@ overflow rejection without mutation, and translation history undo/redo. The
 graphical app additionally tests camera-axis projection, perspective
 world-units-per-pixel scaling, pointer-driven move/rotation/scale, one-entry
 history behavior, and camera-facing rotation-handle projection. Vulkan image
-presentation remains unimplemented.
+presentation is implemented through the offscreen PBR renderer and egui texture
+upload; asynchronous readback and frame pipelining remain future work.
