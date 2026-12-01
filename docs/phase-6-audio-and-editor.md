@@ -11,14 +11,14 @@ stable play/stop state restoration.
 
 ### Audio core
 
-- The audio crate now uses miniaudio through a pinned dependency and opens the
-  default playback device only when AudioEngine::open_default is called.
+- The audio crate now uses maudio 0.1.16, a pinned low-level Rust wrapper
+  around miniaudio, and opens the default playback device only when AudioEngine::open_default is called.
 - AudioEngine owns the native device and software mixer. Explicit shutdown
   stops the device before clearing mixer voices; dropping the engine releases
-  the device through the native wrapper's RAII lifecycle.
+  the device through maudio's RAII lifecycle.
 - AudioClip owns immutable interleaved f32 PCM, with validated mono/stereo
   channel counts, sample-rate bounds, complete frames, finite samples, and a
-  64 MiB sample-data cap. The miniaudio memory decoder converts supported
+  64 MiB sample-data cap. The maudio memory decoder converts supported
   encoded inputs to 48 kHz stereo f32, with a 64 MiB encoded-input cap and the
   same decoded-sample cap.
 - AudioClipCache shares decoded clips by validated AssetUri. Cache eviction is
@@ -40,11 +40,13 @@ stable play/stop state restoration.
   silence for that callback buffer.
 - Null-backend tests cover device startup/shutdown without physical hardware.
 
-The current miniaudio dependency is om-fork-miniaudio 0.12.2. Upstream
-miniaudio 0.10.0's bindgen 0.54 failed on current Linux system headers. The
-selected fork contains pre-generated bindings for x86_64 Linux, Windows, and
-macOS, and bindgen is disabled. Only Linux x86_64 has been compiled and tested
-locally; other operating systems and architectures remain validation work.
+The current audio dependency is maudio 0.1.16, a Rust wrapper around
+miniaudio. Its pre-generated binding table covers x86_64 Linux and Windows,
+Intel macOS, and Apple Silicon macOS. The Vorbis feature is enabled for OGG
+decoding; build-time bindgen is not enabled. The
+runtime uses the low-level device and decoder APIs while retaining Z Ideal's
+own mixer and voice lifecycle. The Windows, Intel macOS, and Apple Silicon
+builds are being validated through the published GitHub workflows.
 
 ### Scene and editor audio authoring
 
@@ -112,8 +114,9 @@ and live scene-instance reconciliation remain outstanding.
 3. Deterministic mixer tests and an ignored native-device smoke test are in
    place. Windows/macOS CI explicitly runs the audio crate and workspace suites,
    plus the native default-device lifecycle smoke test. Actual runner results and
-   interactive physical-device output checks remain pending. Apple Silicon audio
-   remains unsupported until arm64 bindings exist.
+   interactive physical-device output checks remain pending. The general CI
+   matrix covers Apple Silicon via macos-latest; the native-device smoke matrix
+   uses macos-15-intel to cover the Intel binding path.
 4. Rotation-ring curve hit-testing, nearest-axis selection, hierarchy-parented
    pointer drags, and single-transaction undo/redo now have regression coverage.
    Further interaction polish can follow visual viewport presentation.
@@ -187,9 +190,11 @@ and live scene-instance reconciliation remain outstanding.
   cargo test --workspace --all-features.
 - Encoded PCM WAV decoding, malformed-input rejection, and cache sharing and
   eviction are covered by deterministic audio crate tests.
-- The native CI matrix uses macos-15-intel because the selected miniaudio
-  dependency currently supplies x86_64 macOS bindings. Apple Silicon audio
-  builds remain unsupported pending a generated/validated arm64 binding path.
+- The general CI matrix uses macos-latest to validate Apple Silicon bindings;
+  the dedicated native-device workflow uses macos-15-intel to validate the
+  Intel macOS device path. maudio 0.1.16 documents pre-generated bindings for
+  both architectures, but this repository still requires the corresponding
+  workflow results before treating both paths as validated.
 - Local Linux validation does not establish Windows/macOS native builds or
   physical audio output. The latest published main CI run checked during this
   work (run 46539361520, commit 988fb6f) failed on all three OS jobs: Windows and

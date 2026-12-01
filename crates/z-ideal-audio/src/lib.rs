@@ -10,9 +10,15 @@ use std::{
     sync::{Arc, Mutex, TryLockError},
 };
 
-use miniaudio::Backend;
-use miniaudio::{
-    Context, Decoder, DecoderConfig, Device, DeviceConfig, DeviceType, Format, FramesMut,
+use maudio::{
+    audio::sample_rate::SampleRate,
+    backend::Backend,
+    context::{Context, ContextBuilder},
+    data_source::sources::decoder::{DecoderBuilder, DecoderOps},
+    device::{
+        Device, DeviceOps,
+        device_builder::{DeviceBuilder, DeviceBuilderOps},
+    },
 };
 use thiserror::Error;
 use z_ideal_assets::AssetUri;
@@ -52,31 +58,43 @@ impl AudioClip {
         if encoded.len() > MAX_ENCODED_AUDIO_BYTES {
             return Err(AudioError::EncodedAudioTooLarge);
         }
-        let config = DecoderConfig::new(Format::F32, OUTPUT_CHANNELS, DEFAULT_SAMPLE_RATE);
-        let mut decoder = Decoder::from_memory(encoded.to_vec(), Some(&config))
+        let mut config = DecoderBuilder::new_f32();
+        config.channels(OUTPUT_CHANNELS);
+        config.sample_rate(SampleRate::Sr48000);
+        let mut decoder = config
+            .copy_memory(encoded.to_vec())
             .map_err(|_| AudioError::InvalidEncodedAudio)?;
-        let frame_count = usize::try_from(decoder.length_in_pcm_frames())
-            .map_err(|_| AudioError::InvalidEncodedAudio)?;
+        let frame_count = usize::try_from(
+            decoder
+                .length_pcm()
+                .map_err(|_| AudioError::InvalidEncodedAudio)?,
+        )
+        .map_err(|_| AudioError::InvalidEncodedAudio)?;
         let max_frames = MAX_AUDIO_CLIP_SAMPLES / OUTPUT_CHANNELS as usize;
         if frame_count == 0 || frame_count > max_frames {
             return Err(AudioError::InvalidEncodedAudio);
         }
         let mut samples = Vec::with_capacity(frame_count * OUTPUT_CHANNELS as usize);
         let mut chunk = vec![0.0_f32; 4096 * OUTPUT_CHANNELS as usize];
-        loop {
-            let mut frames = FramesMut::wrap(&mut chunk, Format::F32, OUTPUT_CHANNELS);
-            let decoded = usize::try_from(decoder.read_pcm_frames(&mut frames))
+        let mut remaining_frames = frame_count;
+        while remaining_frames > 0 {
+            let chunk_frames = remaining_frames.min(4096);
+            let chunk_samples = chunk_frames
+                .checked_mul(OUTPUT_CHANNELS as usize)
+                .ok_or(AudioError::InvalidEncodedAudio)?;
+            let decoded = decoder
+                .read_pcm_frames_into(&mut chunk[..chunk_samples])
                 .map_err(|_| AudioError::InvalidEncodedAudio)?;
-            if decoded == 0 {
-                break;
+            if decoded == 0 || decoded > chunk_frames {
+                return Err(AudioError::InvalidEncodedAudio);
             }
             let sample_count = decoded
                 .checked_mul(OUTPUT_CHANNELS as usize)
                 .ok_or(AudioError::InvalidEncodedAudio)?;
-            if samples.len().saturating_add(sample_count) > MAX_AUDIO_CLIP_SAMPLES {
-                return Err(AudioError::InvalidEncodedAudio);
-            }
-            samples.extend_from_slice(&frames.as_samples::<f32>()[..sample_count]);
+            samples.extend_from_slice(&chunk[..sample_count]);
+            remaining_frames = remaining_frames
+                .checked_sub(decoded)
+                .ok_or(AudioError::InvalidEncodedAudio)?;
         }
         Self::new(samples, OUTPUT_CHANNELS, DEFAULT_SAMPLE_RATE)
             .map_err(|_| AudioError::InvalidEncodedAudio)
@@ -278,12 +296,12 @@ pub enum AudioError {
     #[error("audio playback device is not running")]
     DeviceNotRunning,
     /// Native audio backend failed.
-    #[error("miniaudio backend error: {0:?}")]
-    Backend(miniaudio::Error),
+    #[error("native audio backend error: {0:?}")]
+    Backend(maudio::MaudioError),
 }
 
-impl From<miniaudio::Error> for AudioError {
-    fn from(error: miniaudio::Error) -> Self {
+impl From<maudio::MaudioError> for AudioError {
+    fn from(error: maudio::MaudioError) -> Self {
         Self::Backend(error)
     }
 }
@@ -365,9 +383,10 @@ impl Mixer {
 /// Initialization is explicit. Backend failure is returned to the caller and
 /// does not affect unrelated engine systems. The device is stopped before
 /// mixer state is released by shutdown; dropping the engine also uses
-/// miniaudio's RAII device cleanup.
+/// maudio's RAII device cleanup.
 pub struct AudioEngine {
-    device: Option<Device>,
+    device: Option<Device<f32>>,
+    _context: Option<Context>,
     mixer: Arc<Mutex<Mixer>>,
     sample_rate: u32,
     next_voice_id: u64,
@@ -382,26 +401,22 @@ impl AudioEngine {
     fn open_with_context(context: Option<Context>) -> Result<Self, AudioError> {
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         let callback_mixer = Arc::clone(&mixer);
-        let mut config = DeviceConfig::new(DeviceType::Playback);
-        config.set_sample_rate(DEFAULT_SAMPLE_RATE);
-        config.playback_mut().set_format(Format::F32);
-        config.playback_mut().set_channels(OUTPUT_CHANNELS);
-        config.set_data_callback(move |device, output, _input| {
-            if output.format() != Format::F32 || output.channels() != OUTPUT_CHANNELS {
-                output.as_bytes_mut().fill(0);
-                return;
-            }
-            let rate = device.sample_rate();
-            let samples = output.as_samples_mut::<f32>();
-            match callback_mixer.try_lock() {
-                Ok(mut state) => state.render(samples, rate),
-                Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => samples.fill(0.0),
-            }
-        });
-        let device = Device::new(context, &config)?;
-        device.start()?;
+        let mut initial_builder = DeviceBuilder::playback();
+        let mut config = initial_builder.f32();
+        config.playback_channels(OUTPUT_CHANNELS);
+        config.sample_rate(SampleRate::Sr48000);
+        if let Some(context_ref) = context.as_ref() {
+            config.context(context_ref);
+        }
+        let mut device =
+            config.with_callback(move |_device, output| match callback_mixer.try_lock() {
+                Ok(mut state) => state.render(output, DEFAULT_SAMPLE_RATE),
+                Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => output.fill(0.0),
+            })?;
+        device.device_start()?;
         Ok(Self {
             device: Some(device),
+            _context: context,
             mixer,
             sample_rate: DEFAULT_SAMPLE_RATE,
             next_voice_id: 1,
@@ -522,10 +537,11 @@ impl AudioEngine {
 
     /// Stops and releases the native device. Repeated calls are harmless.
     pub fn shutdown(&mut self) -> Result<(), AudioError> {
-        if let Some(device) = self.device.as_ref() {
-            device.stop()?;
+        if let Some(device) = self.device.as_mut() {
+            device.device_stop()?;
         }
         self.device = None;
+        self._context = None;
         self.mixer
             .lock()
             .map_err(|_| AudioError::MixerUnavailable)?
@@ -540,7 +556,9 @@ impl AudioEngine {
     /// not produce audible output. It is useful for dedicated servers and
     /// deterministic runtime integration tests.
     pub fn open_null() -> Result<Self, AudioError> {
-        let context = Context::new(&[Backend::Null], None)?;
+        let mut context_builder = ContextBuilder::new();
+        context_builder.preferred_backends([Backend::Null]);
+        let context = context_builder.build()?;
         Self::open_with_context(Some(context))
     }
 }

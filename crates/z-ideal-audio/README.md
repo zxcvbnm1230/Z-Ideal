@@ -9,12 +9,12 @@ does not initialize a device implicitly.
 Call AudioEngine::open_default explicitly. Device initialization errors are
 returned as AudioError::Backend and do not prevent unrelated engine systems
 from starting. AudioEngine::shutdown stops and releases the native device;
-dropping AudioEngine also releases it through miniaudio's RAII wrapper.
+dropping AudioEngine also releases it through maudio's RAII device wrapper.
 
 AudioClip owns immutable interleaved f32 PCM. The initial PCM constructor accepts
 mono or stereo data at 8–192 kHz, rejects empty, incomplete, or non-finite input,
 and is capped at 16,777,216 samples (64 MiB of f32 data). AudioClip::decode
-uses miniaudio's in-memory decoder and converts supported encoded sources to
+uses maudio's in-memory decoder and converts supported encoded sources to
 48 kHz stereo f32. Encoded input is capped at 64 MiB and decoded PCM remains
 subject to the sample cap. Decode work is synchronous and belongs on an asset
 loading thread, not the audio callback.
@@ -23,7 +23,7 @@ AudioClipCache keys immutable decoded clips by validated AssetUri. Repeated
 loads share the same Arc; source replacement is explicit through remove before
 loading the updated bytes. Eviction only drops the cache's reference, so active
 voices keep their clip alive until playback ends or the voice is stopped.
-AudioEngine::open_null explicitly selects miniaudio's Null backend for headless
+AudioEngine::open_null explicitly selects maudio's Null backend for headless
 execution and tests; it runs the regular callback but produces no audible
 output.
 
@@ -43,7 +43,7 @@ itself is not promised.
 
 ## Native-device validation
 
-The regular audio tests use miniaudio's Null backend and run in CI. A separate
+The regular audio tests use maudio's Null backend and run in CI. A separate
 ignored native-device smoke test opens the host's default output, plays a quiet
 440 Hz tone for approximately 150 ms, stops the voice, and shuts down the
 native device. Run it manually on a machine with an available output device:
@@ -61,14 +61,13 @@ voice lifecycle, not physical speaker output.
 
 ## Native dependency
 
-The workspace pins om-fork-miniaudio 0.12.2 as the miniaudio crate. The upstream
-0.10.0 binding dependency used bindgen 0.54 and failed to parse current Linux
-system headers during this implementation. The fork includes pre-generated
-bindings for x86_64 Linux, Windows, and macOS; bindgen is disabled so builds do
-not require libclang. The pre-generated binding path has only been compiled and
-tested on x86_64 Linux in this phase. Other target triples, especially
-non-x86_64 architectures, require explicit CI validation before being claimed
-as supported.
+The workspace pins maudio 0.1.16, a Rust wrapper around miniaudio. The audio
+runtime uses its low-level device and decoder APIs with the project-owned mixer.
+The release ships pre-generated bindings documented as tested for x86_64 Linux,
+Windows, x86_64 macOS, and Apple Silicon macOS. The project enables the
+Vorbis feature for OGG decoding and does not enable build-time binding generation. This phase validates Linux locally and uses the
+GitHub CI matrix for Windows and Apple Silicon, plus the native-device workflow
+for Windows and Intel macOS.
 
 ## Current limitations
 
@@ -91,7 +90,8 @@ as supported.
   and produce diagnostics; non-spatial emitters do not require a listener.
 - Doppler, occlusion, reverb zones, and multi-listener mixing are not
   implemented.
-- No physical audio device test has been run in the current environment. The
-  Null backend validates device creation/start/stop and the mixer has
-  deterministic unit tests. Native platform builds beyond x86_64 Linux and
-  physical audio hardware have not been validated in this phase.
+- The native default-device lifecycle smoke test passed locally on Linux with
+  an active audio sink, including device startup, voice playback, stop, and
+  shutdown. That test does not verify that a physical speaker was audible;
+  Windows and macOS hosted-runner results remain pending, and speaker audibility
+  still requires an interactive listening check.
