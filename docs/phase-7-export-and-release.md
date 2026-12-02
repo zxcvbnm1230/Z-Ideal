@@ -585,6 +585,25 @@ Release executable compatibility baselines — 2026-12-02:
   runtime baselines. They are checked by unit tests so a later package edit
   cannot silently remove the documented prerequisites.
 
+Native audio dynamic-load inspection — commit db06239:
+- Windows 2025 x86_64: the native default-device smoke test opened, played its
+  test tone through, and shut down the default audio device successfully. A
+  PowerShell process-module snapshot while the test ran observed Windows
+  system modules including `MMDevApi.dll`, `dsound.dll`, `wdmaud.drv`,
+  `winmm.dll`, `winmmbase.dll`, `msdmo.dll`, `ResampleDmo.DLL`, `ucrtbase.dll`,
+  and the standard COM, device-enumeration, and system runtime modules. The
+  observed modules were all loaded from `C:\Windows\System32` or
+  `C:\Windows\SYSTEM32`; no third-party audio DLL was observed.
+- macOS 15 Intel: the same native default-device lifecycle test passed with
+  `DYLD_PRINT_LIBRARIES=1`. The trace included `AudioUnit`, `AVFoundation`,
+  `AVFAudio`, `CoreAudioOrchestration`, `IsolatedCoreAudioClient`, and the
+  `CoreAudio.component` implementation, with their transitive Apple system
+  frameworks. No third-party audio library was observed.
+- These checks exercise miniaudio's native default-device audio path on the
+  hosted Windows and Intel macOS runners. They do not prove every audio backend
+  or driver on every OS version, nor capture dynamically loaded Vulkan/GUI
+  dependencies of the packaged application on Windows/macOS.
+
 
 Validation rerun for commit 2a23691 — 2026-12-02:
 - GitHub CI quality passed on Ubuntu 24.04, Windows, and macOS; formatting,
