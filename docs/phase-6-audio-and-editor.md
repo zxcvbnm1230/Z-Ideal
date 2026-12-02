@@ -4,8 +4,9 @@
 
 Phase 6 covers miniaudio device/resource lifecycle, spatial audio components,
 and the editor hierarchy, inspector, viewport, gizmos, asset browser, and play
-mode. The exit gate remains editor authoring workflow integration tests and
-stable play/stop state restoration.
+mode. Authoring/save/load/Play/Stop integration tests and PBR viewport pixel
+validation pass. Remaining acceptance checks are interactive GUI visual
+inspection and confirmation of audible output on a physical audio device.
 
 ## Initial implementation
 
@@ -109,14 +110,14 @@ and live scene-instance reconciliation remain outstanding.
 
 1. Editor-side audio package workflow now supports automatic Play-mode rebuilding and mounting. The GUI worker watches `assets/audio`, debounces source changes, cooks to process- and worker-unique immutable package directories, verifies manifests and fingerprints, and sends generation paths to the UI thread. The UI opens the native device only when a verified generation is ready and mounts it through decode-before-replace semantics; failed device creation or mounting retains the candidate for retry while the previous audio system remains active. Manual mounting of external cooked packages remains available. After successful mounts, retention prunes older completed package directories while preserving the three newest, the active generation, and any pending retry.
 2. Transform-driven spatial audio is implemented with documented coordinate,
-   distance, attenuation, pan, and listener-selection policies. Remaining audio
-   work is native Windows/macOS validation and physical-device smoke testing.
+   distance, attenuation, pan, and listener-selection policies. Native Windows
+   2025 and Intel macOS 15 device-lifecycle validation now pass; physical-device
+   audibility still requires an interactive listening check.
 3. Deterministic mixer tests and an ignored native-device smoke test are in
-   place. Windows/macOS CI explicitly runs the audio crate and workspace suites,
-   plus the native default-device lifecycle smoke test. Actual runner results and
-   interactive physical-device output checks remain pending. The general CI
-   matrix covers Apple Silicon via macos-latest; the native-device smoke matrix
-   uses macos-15-intel to cover the Intel binding path.
+   place. General CI run 46793860268 and native-platform run 46793860077 passed
+   on commit e25de5a. The native matrix includes Windows 2025 and macOS 15 Intel
+   device lifecycle smoke tests; general CI covers macOS Apple Silicon through
+   macos-latest. Hosted-runner success validates lifecycle, not speaker output.
 4. Rotation-ring curve hit-testing, nearest-axis selection, hierarchy-parented
    pointer drags, and single-transaction undo/redo now have regression coverage.
    Further interaction polish can follow visual viewport presentation.
@@ -153,7 +154,8 @@ and live scene-instance reconciliation remain outstanding.
   explicitly run on the local PipeWire/ALSA output and passed (device open,
   voice start/stop, and shutdown; 150 ms test tone). This verifies the Linux
   device lifecycle; physical audibility still requires a listener's confirmation.
-  The native-platform workflow is published; Windows/macOS runner results are pending.
+  Windows 2025 and macOS 15 Intel native-device smoke tests also passed in run
+  46793860077 on commit e25de5a.
 - runtime audio package discovery, symlink rejection, encoded-size limits,
   cooked-manifest verification, packaged-clip-to-scene-playback, and
   transactional package-replacement tests: 6 passed.
@@ -190,20 +192,17 @@ and live scene-instance reconciliation remain outstanding.
   cargo test --workspace --all-features.
 - Encoded PCM WAV decoding, malformed-input rejection, and cache sharing and
   eviction are covered by deterministic audio crate tests.
-- The general CI matrix uses macos-latest to validate Apple Silicon bindings;
-  the dedicated native-device workflow uses macos-15-intel to validate the
-  Intel macOS device path. maudio 0.1.16 documents pre-generated bindings for
-  both architectures, but this repository still requires the corresponding
-  workflow results before treating both paths as validated.
-- Local Linux validation does not establish Windows/macOS native builds or
-  physical audio output. The latest published main CI run checked during this
-  work (run 46539361520, commit 988fb6f) failed on all three OS jobs: Windows and
-  macOS hit a temp-directory canonical-path mismatch in the scene save test, and
-  Ubuntu rustdoc rejected two malformed intra-doc links. The current worktree
-  fixes the path assertion by comparing canonical paths and changes the two
-  references to code spans. The new `native-platform-validation.yml` workflow
-  adds Windows 2025 and macOS 15 Intel audio-device smoke tests; remote runner
-  results are pending. Interactive speaker checks remain manual. Runtime package
+- The general CI matrix passed on macos-latest (Apple Silicon), Windows, and
+  Ubuntu in run 46793860268; the dedicated native-platform workflow passed on
+  Windows 2025, macOS 15 Intel, and Ubuntu in run 46793860077. The native-device
+  smoke tests therefore validate both Apple Silicon and Intel macOS binding
+  paths, as well as Windows. Interactive speaker checks remain manual.
+- An earlier main-branch CI run (46539361520, commit 988fb6f) failed on all
+  three OS jobs: Windows and macOS hit a temp-directory canonical-path mismatch
+  in the scene save test, and Ubuntu rustdoc rejected two malformed intra-doc
+  links. Those issues were addressed by canonical path comparison and code-span
+  references; the current cross-platform runs pass. Hosted-runner lifecycle
+  validation does not establish physical audio output. Runtime package
   discovery/loading, versioned manifest cooking,
   and verified source loading are implemented. The editor Assets panel
   discovers WAV, MP3, FLAC, and OGG files, registers metadata in

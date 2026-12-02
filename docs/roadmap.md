@@ -94,11 +94,12 @@ renders selected glTF scenes into the egui texture. The PBR scene pixel test
 passes on the local Vulkan ICD with validation enabled. Readback is synchronous
 and UI-thread-bound, so asynchronous frame pipelining and interactive visual
 inspection remain. The Assets panel supports filename search and type filters in
-addition to scene opening, glTF import, and audio registration. Windows/macOS CI
-workflow is published; remote runner results and physical-device output checks
-are pending.
+addition to scene opening, glTF import, and audio registration. General CI and
+native-platform CI now pass across Ubuntu, Windows 2025, and macOS (Apple Silicon
+and Intel); native audio device lifecycle smoke tests pass on Windows and Intel
+macOS. Physical-device output checks remain manual.
 
-**Exit gate:** editor authoring and PBR viewport pixel tests; stable play/stop state restoration; passing Windows/macOS native audio CI; and interactive physical-device audio output checks.
+**Exit gate:** editor authoring and PBR viewport pixel tests and stable play/stop state restoration (passing); Windows/macOS native audio CI (passing); interactive GUI visual inspection and physical-device audio output checks (remaining).
 
 ## Phase 7 — Export and release hardening
 - Asset cooking and runtime manifest.

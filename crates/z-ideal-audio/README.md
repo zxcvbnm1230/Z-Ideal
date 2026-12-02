@@ -91,7 +91,7 @@ for Windows and Intel macOS.
 - Doppler, occlusion, reverb zones, and multi-listener mixing are not
   implemented.
 - The native default-device lifecycle smoke test passed locally on Linux with
-  an active audio sink, including device startup, voice playback, stop, and
-  shutdown. That test does not verify that a physical speaker was audible;
-  Windows and macOS hosted-runner results remain pending, and speaker audibility
-  still requires an interactive listening check.
+  an active audio sink and in the Windows 2025 / macOS 15 Intel native-platform
+  CI matrix (run 46793860077, commit e25de5a), including device startup, voice
+  playback, stop, and shutdown. Hosted-runner success does not verify physical
+  speaker audibility; an interactive listening check is still required.
