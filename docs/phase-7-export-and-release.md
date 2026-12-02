@@ -438,14 +438,101 @@ package builder. The editor export regression test now creates a project-root
 symlink alias on Unix so the path-normalization case remains covered.
 
 Local Linux validation after the fix:
-- cargo test -p z-ideal-editor-app --all-features: 58 passed, 1 ignored.
+- cargo fmt --all -- --check: passed.
+- cargo clippy --workspace --all-targets --all-features -- -D warnings: passed.
+- cargo test --workspace --all-features: passed; the editor export regression
+  test is included (58 editor tests passed, 1 Vulkan-only editor test ignored).
 - The focused graphical_export_builds_verified_package_from_saved_scene test
   passed with a symlink-aliased project root.
-- cargo clippy -p z-ideal-editor-app --all-targets --all-features -- -D warnings:
-  passed.
-- git diff --check: passed before this documentation update.
+- git diff --check: passed.
 
-The original GitHub runs for commit 698e5bfc failed the editor export test on
-Windows, macOS Apple Silicon, and macOS Intel because they predate this fix.
-The correction must be pushed and the cross-platform workflows rerun before
-those platforms can be marked validated.
+The correction was committed and pushed as 556e508
+(Fix cross-platform editor export path validation). New GitHub CI, native
+platform, and Vulkan validation runs were triggered by that push. The original
+commit 698e5bfc run had passed Linux quality and Vulkan validation, but its
+Windows and macOS test jobs failed before the fix. Windows and macOS remain
+unvalidated until the new run completes successfully.
+
+
+Validation rerun for commit 556e508 — 2026-12-02:
+- GitHub Native platform validation: passed on Ubuntu 24.04, Windows 2025,
+  and macOS 15 Intel. Windows and macOS native audio device lifecycle smoke
+  tests passed as well as workspace formatting, Clippy, and tests.
+- GitHub Vulkan offscreen validation: passed, including lavapipe offscreen
+  readback, runtime renderer checks, Wayland presentation, and relocated
+  packaged-runtime clean-room launch.
+- GitHub CI quality: Ubuntu 24.04 and macOS quality jobs passed; the Windows
+  quality job's formatting, Clippy, tests, and documentation steps also passed.
+- GitHub dependency/license policy job passed.
+- The four-platform release executable/archive matrix was still running at the
+  time of this note; archive and relocated-package results are not yet claimed.
+
+
+## Native loader requirements audit — 2026-12-02
+
+The runtime uses ash 0.38 with its dynamically loaded Vulkan entry point. Its
+platform loader names are explicit in ash's implementation:
+- Linux: libvulkan.so.1.
+- Windows: vulkan-1.dll.
+- macOS: libvulkan.dylib (normally provided by a MoltenVK-compatible Vulkan
+  loader installation).
+
+These libraries are loaded at runtime and therefore do not appear in the
+static ELF NEEDED list, PE import table, or Mach-O linked-library list. The
+release ZIPs do not bundle them. A compatible Vulkan 1.3 driver/ICD is also
+required; installing the loader alone is insufficient.
+
+The Linux runtime's winit 0.30 default features include X11 and Wayland, with
+dynamic loading enabled for Wayland. The user environment must provide a
+supported display server and its system libraries. The miniaudio-backed audio
+engine uses native OS audio services; it does not bundle a system audio server
+or physical device. Linux ldd inspection of the release executables found only
+the standard C/C++ runtime libraries in the static dependency list, so it does
+not account for these dynamically loaded backends.
+
+The release README now names the exact Vulkan loader library expected by each
+supported target. This is a documented loader prerequisite, not a complete
+recursive native dependency closure or a substitute for a clean-machine launch.
+The platform release matrix is still the source of truth for build/archive
+verification; actual Windows/macOS GUI, Vulkan-driver and audio-device launch
+checks remain distinct release gates.
+
+
+Windows release-packaging follow-up — 2026-12-02:
+
+The release executable build succeeded on Windows, but its packaging-tool test
+step found two host-specific issues. First, the manifest hasher compared
+lstat(path) timestamps directly with fstat(handle) timestamps; Windows can
+report different timestamp precision for those two APIs. It now compares the
+opened descriptor's metadata before and after hashing and separately checks
+that the path still names the same regular file. Second, Windows rejects
+fsync on a read-only file handle; archive publication now opens the temporary
+archive read/write before flushing it. These checks remain enabled; no test
+was skipped or relaxed.
+
+Local validation after these fixes: all 10 Python release-tool tests pass,
+including deterministic ZIP generation, modified-content rejection, symlink
+rejection, and target-specific Vulkan-loader documentation. The Windows
+release workflow for commit 556e508 predates these fixes and must be rerun.
+
+
+Native dependency inspection of CI-built artifacts — 2026-12-02:
+- Linux x86_64: the CI-built editor and runtime directly need libm, libstdc++,
+  libgcc_s, libc, and the ELF dynamic loader. The exporter directly needs
+  libgcc_s, libc, and the ELF dynamic loader. No unresolved ldd entries were
+  reported. The release manifest, ZIP, and relocated headless package smoke
+  all passed on this target.
+- macOS arm64: llvm-objdump reports only Apple system libraries and frameworks
+  (AppKit, QuartzCore, Foundation, ApplicationServices, CoreGraphics,
+  CoreVideo, Carbon, CoreFoundation, ColorSync, CoreServices, libSystem,
+  libc++, libobjc, and libiconv) for the editor/runtime; the exporter links
+  only libSystem. No third-party linked dylib was found. The release manifest,
+  ZIP, and relocated headless package smoke all passed on this target.
+- Windows x86_64: executable compilation passed, but the packaging test step
+  failed before the upload step, so no Windows binary artifact was available
+  for import-table inspection in this run.
+
+These are direct linked-dependency inventories only. They do not enumerate
+libraries loaded later through dlopen/LoadLibrary; the Vulkan loader and Linux
+window-system backends are covered separately above. macOS Intel release
+compilation was still running when this note was written.

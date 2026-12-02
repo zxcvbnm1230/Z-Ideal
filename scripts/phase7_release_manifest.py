@@ -37,19 +37,23 @@ def hash_regular_file(path: Path) -> dict[str, object]:
             digest.update(chunk)
         after = os.fstat(stream.fileno())
 
+    # Compare descriptor metadata with itself across the read. On Windows,
+    # lstat(path) and fstat(handle) can report different timestamp precision;
+    # use the path stat only to detect replacement of the opened file.
+    path_after = path.lstat()
     if (
-        after.st_dev,
-        after.st_ino,
-        after.st_size,
-        after.st_mtime_ns,
-        after.st_ctime_ns,
-    ) != (
-        before.st_dev,
-        before.st_ino,
-        before.st_size,
-        before.st_mtime_ns,
-        before.st_ctime_ns,
-    ) or byte_count != before.st_size:
+        (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        != (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_size,
+            opened.st_mtime_ns,
+            opened.st_ctime_ns,
+        )
+        or (path_after.st_dev, path_after.st_ino) != (opened.st_dev, opened.st_ino)
+        or not stat.S_ISREG(path_after.st_mode)
+        or byte_count != opened.st_size
+    ):
         raise ValueError(f"artifact changed while hashing: {path}")
 
     return {

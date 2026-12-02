@@ -6,11 +6,23 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from phase7_package_release import create_archive, verify_archive
+from phase7_package_release import create_archive, release_readme, verify_archive
 from phase7_release_manifest import ARTIFACT_STEMS, build_manifest
 
 
 class ReleasePackageTests(unittest.TestCase):
+    def test_release_readme_documents_platform_vulkan_loader(self) -> None:
+        expected = {
+            "linux-x86_64": "libvulkan.so.1",
+            "windows-x86_64": "vulkan-1.dll",
+            "macos-arm64": "libvulkan.dylib",
+            "macos-x86_64": "libvulkan.dylib",
+        }
+        for target, loader in expected.items():
+            with self.subTest(target=target):
+                self.assertIn(loader, release_readme(target))
+        self.assertIn("xkbcommon", release_readme("linux-x86_64"))
+
     def _fixture(self, root: Path) -> tuple[Path, Path]:
         binary_dir = root / "release"
         binary_dir.mkdir()

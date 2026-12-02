@@ -32,6 +32,12 @@ def release_readme(target: str) -> str:
         "macos-arm64": "macOS Apple silicon (arm64)",
         "macos-x86_64": "macOS Intel (x86_64)",
     }[target]
+    vulkan_loader = {
+        "linux-x86_64": "libvulkan.so.1",
+        "windows-x86_64": "vulkan-1.dll",
+        "macos-arm64": "libvulkan.dylib (commonly supplied through MoltenVK)",
+        "macos-x86_64": "libvulkan.dylib (commonly supplied through MoltenVK)",
+    }[target]
     return (
         f"Z Ideal release bundle — {platform}\n"
         "============================================================\n\n"
@@ -42,9 +48,10 @@ def release_readme(target: str) -> str:
         "- release-manifest.json: SHA-256 and size inventory for the executables\n"
         "- phase7_release_manifest.py: portable inventory verification utility\n\n"
         "System requirements:\n"
-        "- A Vulkan 1.3-capable graphics driver and Vulkan loader compatible with this OS.\n"
+        f"- Vulkan loader library: {vulkan_loader}.\n"
+        "- A Vulkan 1.3-capable graphics driver compatible with this OS and GPU.\n"
         "- The operating system's standard C/C++ runtime libraries.\n"
-        "- On Linux, a supported window-system stack (Wayland or X11) and audio system.\n"
+        "- On Linux, a Wayland or X11 session, xkbcommon, and a working audio backend.\n"
         "- On Windows/macOS, the platform's supported windowing and audio services.\n\n"
         "The ZIP contains the Z Ideal executables; it does not bundle Vulkan drivers,\n"
         "the Vulkan loader, operating-system libraries, or vendor GPU components.\n"
@@ -110,7 +117,7 @@ def create_archive(binary_dir: Path, manifest_path: Path, target: str, output: P
                 )
                 archive.writestr(_zip_info(f"{prefix}/{name}", mode), payload)
         verify_archive(temporary_path, binary_dir, manifest_path, target)
-        with temporary_path.open("rb") as stream:
+        with temporary_path.open("rb+") as stream:
             os.fsync(stream.fileno())
         # Do not overwrite an archive created concurrently after the initial check.
         os.link(temporary_path, output)
