@@ -63,9 +63,10 @@ not describe them as signatures.
    graphics-queue GPU timestamp distributions when supported. Host measurements
    may include presentation waits; GPU timestamps measure recorded GPU commands
    and exclude display scan-out. Cargo-deny policy runs in CI. Representative
-   performance baselines, final native Vulkan/GUI dependency review, independent
-   clean dependency rebuilds, and platform GUI launch validation remain release
-   gates.
+   performance baselines, final native Vulkan/GUI dependency review, a full
+   clean dependency rebuild on each non-Linux target, and platform GUI launch
+   validation remain release gates. The Linux x86_64 release matrix now compares
+   its release baseline with a full `cargo clean` rebuild before packaging.
 
 ## Implemented: game-package manifest contract
 
@@ -120,10 +121,12 @@ directory without overwriting existing output.
    test runs in Vulkan CI on Linux. Windows/macOS launch validation remains open.
 5. **Release hardening — initial slice implemented:** startup build metadata,
    panic diagnostics, opt-in host/GPU timestamp frame distributions, cargo-deny
-   policy, and cross-platform CI are in place. Representative performance
-   baselines, final native Vulkan/GUI dependency review, independent clean
-   dependency rebuilds, Windows/macOS GUI launch, and legal review of the
-   declared dual-license distribution remain open.
+   policy, and cross-platform CI are in place. The Linux x86_64 release job now
+   compares its release baseline with a full `cargo clean` dependency rebuild
+   before packaging. Equivalent clean rebuilds on Windows/macOS, representative
+   performance baselines, final native Vulkan/GUI dependency review, Windows/macOS
+   GUI launch, and legal review of the declared dual-license distribution remain
+   open.
 
 Cross-platform release executable builds now run on Ubuntu x86_64, Windows
 x86_64, macOS arm64, and macOS x86_64 CI runners. Each matrix job creates and
@@ -684,6 +687,8 @@ GPU timestamp implementation validation — 2026-12-02:
   layer reported no messages during the first PBR frame, and three 300-frame
   windows returned nonzero GPU timestamp samples. The smoke also verified that
   a mismatched package target is rejected before window creation.
-- The updated smoke now requires GPU timestamp samples and is part of the
-  Vulkan CI workflow. CI validation of this new query path is pending the next
-  GitHub run; the previous passing Vulkan run predates this change.
+- The updated smoke now requires GPU timestamp samples and passed in GitHub
+  Vulkan validation run 46852285170 on Mesa llvmpipe (LLVM 20.1.2). Two full
+  300-frame windows were captured; the second reported GPU elapsed p50 1.492 ms
+  and p95 1.565 ms. This confirms the query path on lavapipe as well as NVIDIA,
+  but remains a simple-scene smoke rather than a representative workload.

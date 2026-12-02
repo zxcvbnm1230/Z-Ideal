@@ -30,41 +30,61 @@ jobs:
         include:
           - platform: linux-x86_64
             os: ubuntu-24.04
+            release_dir: build/phase7-release
+            clean_rebuild: true
           - platform: windows-x86_64
             os: windows-latest
+            release_dir: target/release
+            clean_rebuild: false
           - platform: macos-arm64
             os: macos-15
+            release_dir: target/release
+            clean_rebuild: false
           - platform: macos-x86_64
             os: macos-15-intel
+            release_dir: target/release
+            clean_rebuild: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build release executables
+      - name: Set reproducible release build environment
+        shell: bash
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "TZ=UTC" >> "$GITHUB_ENV"
+          echo "LC_ALL=C" >> "$GITHUB_ENV"
+          echo "ZERO_AR_DATE=1" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: Build release baseline executables
         run: cargo build --locked --release -p z-ideal-editor-app -p z-ideal-runtime-app -p z-ideal-export
+      - name: Compare independent clean dependency build
+        if: matrix.clean_rebuild
+        run: python scripts/phase7_reproducible_build.py --workspace-root . --baseline-dir target/release --output-dir ${{ matrix.release_dir }}
       - name: Test release packaging tools
         run: python -m unittest discover -s scripts -p 'test_*.py'
       - name: Generate release artifact manifest
-        run: python scripts/phase7_release_manifest.py --target "${{ matrix.platform }}" --binary-dir target/release --output target/release/release-manifest.json
+        run: python scripts/phase7_release_manifest.py --target "${{ matrix.platform }}" --binary-dir "${{ matrix.release_dir }}" --output "${{ matrix.release_dir }}/release-manifest.json"
       - name: Verify release artifact manifest
-        run: python scripts/phase7_release_manifest.py --verify --binary-dir target/release --manifest target/release/release-manifest.json
+        run: python scripts/phase7_release_manifest.py --verify --binary-dir "${{ matrix.release_dir }}" --manifest "${{ matrix.release_dir }}/release-manifest.json"
       - name: Create platform release archive
-        run: python scripts/phase7_package_release.py --binary-dir target/release --manifest target/release/release-manifest.json --target "${{ matrix.platform }}" --output "target/release/z-ideal-${{ matrix.platform }}.zip"
+        run: python scripts/phase7_package_release.py --binary-dir "${{ matrix.release_dir }}" --manifest "${{ matrix.release_dir }}/release-manifest.json" --target "${{ matrix.platform }}" --output "${{ matrix.release_dir }}/z-ideal-${{ matrix.platform }}.zip"
       - name: Verify platform release archive
-        run: python scripts/phase7_package_release.py --verify --binary-dir target/release --manifest target/release/release-manifest.json --target "${{ matrix.platform }}" --archive "target/release/z-ideal-${{ matrix.platform }}.zip"
+        run: python scripts/phase7_package_release.py --verify --binary-dir "${{ matrix.release_dir }}" --manifest "${{ matrix.release_dir }}/release-manifest.json" --target "${{ matrix.platform }}" --archive "${{ matrix.release_dir }}/z-ideal-${{ matrix.platform }}.zip"
       - name: Validate relocated package without graphics
-        run: python scripts/phase7-cross-platform-package-smoke.py --binary-dir target/release
+        run: python scripts/phase7-cross-platform-package-smoke.py --binary-dir "${{ matrix.release_dir }}"
       - name: Upload release executables and archive
         uses: actions/upload-artifact@v4
         with:
           name: z-ideal-release-${{ matrix.platform }}
           path: |
-            target/release/z-ideal-editor-app*
-            target/release/z-ideal-runtime-app*
-            target/release/z-ideal-export*
-            target/release/release-manifest.json
-            target/release/z-ideal-*.zip
+            ${{ matrix.release_dir }}/z-ideal-editor-app*
+            ${{ matrix.release_dir }}/z-ideal-runtime-app*
+            ${{ matrix.release_dir }}/z-ideal-export*
+            ${{ matrix.release_dir }}/release-manifest.json
+            ${{ matrix.release_dir }}/z-ideal-*.zip
           if-no-files-found: error
           retention-days: 14
 
