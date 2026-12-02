@@ -800,7 +800,13 @@ mod tests {
         assert!(engine.is_running());
         let clip = Arc::new(AudioClip::new(vec![0.1; 64], 1, 48_000).expect("valid clip"));
         let voice = engine
-            .play(clip, AudioPlaybackSettings::default())
+            .play(
+                clip,
+                AudioPlaybackSettings {
+                    looping: true,
+                    ..AudioPlaybackSettings::default()
+                },
+            )
             .expect("voice should start");
         assert!(engine.stop(voice).expect("voice stop should work"));
         assert!(!engine.stop(voice).expect("second stop should be harmless"));
