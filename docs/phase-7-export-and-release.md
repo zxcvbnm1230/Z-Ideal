@@ -546,9 +546,23 @@ Native dependency inspection of CI-built artifacts — 2026-12-02:
   for import-table inspection in this run.
 
 These are direct linked-dependency inventories only. They do not enumerate
-libraries loaded later through dlopen/LoadLibrary; the Vulkan loader and Linux
-window-system backends are covered separately above. macOS Intel release
+libraries loaded later through dlopen/LoadLibrary. macOS Intel release
 compilation was still running when this note was written.
+
+Linux runtime dynamic-load trace — 2026-12-02:
+- `LD_DEBUG=libs` was captured while the relocated runtime presented the glTF
+  scene on Wayland with an NVIDIA GeForce 940MX. The runtime dynamically loaded
+  `libwayland-client.so.0`, `libxkbcommon.so.0`, and `libvulkan.so.1` even though
+  these do not appear in the executable's ELF `DT_NEEDED` entries.
+- The Vulkan loader then loaded this host's NVIDIA driver components and
+  enumerated installed Intel/Mesa ICDs and layers. The trace also observed
+  X11/XCB, DRM, udev, DBus/systemd, SPIR-V Tools, zlib, and zstd shared objects.
+  These are host graphics/window-system dependencies and driver components;
+  they are not bundled in the release ZIP, and the exact set varies by host,
+  selected window backend, installed Vulkan ICDs/layers, and GPU vendor.
+- This trace did not initialize runtime audio and does not establish the full
+  dynamic-load closure for audio, Windows, or macOS. Those remain open review
+  items; no missing direct ELF dependencies were reported by `ldd`.
 
 
 Validation rerun for commit 2a23691 — 2026-12-02:
