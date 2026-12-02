@@ -63,10 +63,10 @@ not describe them as signatures.
    graphics-queue GPU timestamp distributions when supported. Host measurements
    may include presentation waits; GPU timestamps measure recorded GPU commands
    and exclude display scan-out. Cargo-deny policy runs in CI. Representative
-   performance baselines, final native Vulkan/GUI dependency review, a full
-   clean dependency rebuild on each non-Linux target, and platform GUI launch
-   validation remain release gates. The Linux x86_64 release matrix now compares
-   its release baseline with a full `cargo clean` rebuild before packaging.
+   performance baselines, final native Vulkan/GUI dependency review, and
+   platform GUI launch validation remain release gates. Every release-matrix
+   target now compares its release baseline with a full `cargo clean` rebuild
+   before packaging.
 
 ## Implemented: game-package manifest contract
 
@@ -121,12 +121,11 @@ directory without overwriting existing output.
    test runs in Vulkan CI on Linux. Windows/macOS launch validation remains open.
 5. **Release hardening — initial slice implemented:** startup build metadata,
    panic diagnostics, opt-in host/GPU timestamp frame distributions, cargo-deny
-   policy, and cross-platform CI are in place. The Linux x86_64 release job now
+   policy, and cross-platform CI are in place. Every release-matrix target now
    compares its release baseline with a full `cargo clean` dependency rebuild
-   before packaging. Equivalent clean rebuilds on Windows/macOS, representative
-   performance baselines, final native Vulkan/GUI dependency review, Windows/macOS
-   GUI launch, and legal review of the declared dual-license distribution remain
-   open.
+   before packaging. Representative performance baselines, final native
+   Vulkan/GUI dependency review, Windows/macOS GUI launch, and legal review of
+   the declared dual-license distribution remain open.
 
 Cross-platform release executable builds now run on Ubuntu x86_64, Windows
 x86_64, macOS arm64, and macOS x86_64 CI runners. Each matrix job creates and
@@ -302,6 +301,13 @@ constraints; duplicate crate versions remain warnings for review rather than
 an automatic failure. The audit must pass in CI before a release is tagged; local
 workspace tests and Clippy do not replace the advisory database check.
 
+`cargo-deny` audits third-party dependency metadata; it does not supply the
+project's own license texts. The workspace declares `MIT OR Apache-2.0`, but
+this repository currently tracks neither `LICENSE-MIT` nor `LICENSE-APACHE`.
+Before distribution, the project owner must confirm the intended dual-license
+and copyright-holder notice so the canonical license texts and notices can be
+added without inventing rights-holder information.
+
 
 ## Cross-platform release build artifacts
 
@@ -312,8 +318,9 @@ proves compilation on those hosts; it does not yet certify runtime GPU drivers,
 OS-specific dynamic library packaging, code signing, macOS notarization, or
 installer quality.
 
-Each matrix job now writes `target/release/release-manifest.json` after building.
-The deterministic JSON inventory records the platform label, exact executable
+Each matrix job now writes `release-manifest.json` into its isolated release
+staging directory after the baseline and clean rebuild comparison. The
+deterministic JSON inventory records the platform label, exact executable
 filenames, byte lengths, and SHA-256 digests for the editor, runtime, and
 exporter. It is uploaded alongside the binaries; the same script's `--verify`
 mode checks the downloaded files against that inventory. The digest inventory

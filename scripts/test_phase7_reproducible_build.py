@@ -1,5 +1,6 @@
 """Tests for independent, byte-for-byte release build verification."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,7 +56,8 @@ class ReproducibleBuildTests(unittest.TestCase):
             output = root / "output"
             workspace.mkdir()
             output.mkdir()
-            existing = output / ARTIFACT_STEMS[0]
+            executable_suffix = ".exe" if os.name == "nt" else ""
+            existing = output / f"{ARTIFACT_STEMS[0]}{executable_suffix}"
             existing.write_bytes(b"preserve")
             baseline = root / "baseline"
             baseline.mkdir()

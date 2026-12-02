@@ -34,16 +34,16 @@ jobs:
             clean_rebuild: true
           - platform: windows-x86_64
             os: windows-latest
-            release_dir: target/release
-            clean_rebuild: false
+            release_dir: build/phase7-release
+            clean_rebuild: true
           - platform: macos-arm64
             os: macos-15
-            release_dir: target/release
-            clean_rebuild: false
+            release_dir: build/phase7-release
+            clean_rebuild: true
           - platform: macos-x86_64
             os: macos-15-intel
-            release_dir: target/release
-            clean_rebuild: false
+            release_dir: build/phase7-release
+            clean_rebuild: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
