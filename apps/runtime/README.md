@@ -91,3 +91,13 @@ build profile at startup. Panics are recorded through tracing with source
 location and payload while retaining the platform's default panic output. For
 useful crash reports, capture stderr and rerun with `RUST_BACKTRACE=1`; do not
 include private project assets or secrets in submitted logs.
+
+Use `z-ideal-runtime-app --package ./release/game --profile-frames` to enable
+bounded host-side frame profiling. The runtime reports one summary every 300
+frames and a final partial window on event-loop exit. Each summary includes
+p50, p95, maximum, and mean wall-clock elapsed time for the frame interval,
+simulation, render submission/presentation, and total frame work. These
+measurements can include time spent waiting for presentation; they do not
+measure process CPU consumption or GPU execution time. The flag can also be
+combined with the development `--scene`, `--scripts`, and `--audio` options,
+but not with headless `--validate-package`.

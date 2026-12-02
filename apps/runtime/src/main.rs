@@ -124,6 +124,7 @@ struct LaunchConfig {
     audio: Option<PathBuf>,
     package: Option<PathBuf>,
     validate_package: Option<PathBuf>,
+    profile_frames: bool,
 }
 
 impl LaunchConfig {
@@ -134,6 +135,13 @@ impl LaunchConfig {
             let name = option
                 .to_str()
                 .ok_or_else(|| "runtime options must be valid UTF-8".to_owned())?;
+            if name == "--profile-frames" {
+                if config.profile_frames {
+                    return Err("duplicate runtime option: --profile-frames".to_owned());
+                }
+                config.profile_frames = true;
+                continue;
+            }
             let value = args
                 .next()
                 .ok_or_else(|| format!("missing value for {name}"))?;
@@ -160,10 +168,11 @@ impl LaunchConfig {
             && (config.scene.is_some()
                 || config.scripts.is_some()
                 || config.audio.is_some()
-                || config.package.is_some())
+                || config.package.is_some()
+                || config.profile_frames)
         {
             return Err(
-                "--validate-package cannot be combined with --package, --scene, --scripts, or --audio"
+                "--validate-package cannot be combined with --package, --scene, --scripts, --audio, or --profile-frames"
                     .to_owned(),
             );
         }
@@ -313,6 +322,94 @@ fn select_render_camera(world: &z_ideal_scene::World) -> Option<Entity> {
         .next()
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameTimingSample {
+    frame_interval: Duration,
+    simulation_elapsed: Duration,
+    render_elapsed: Duration,
+    frame_work_elapsed: Duration,
+}
+
+#[derive(Debug, Default)]
+struct FrameTimingWindow {
+    samples: Vec<FrameTimingSample>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DurationDistribution {
+    p50_ms: f64,
+    p95_ms: f64,
+    max_ms: f64,
+    mean_ms: f64,
+}
+
+impl FrameTimingWindow {
+    const CAPACITY: usize = 300;
+
+    fn record(&mut self, sample: FrameTimingSample) -> bool {
+        self.samples.push(sample);
+        self.samples.len() >= Self::CAPACITY
+    }
+
+    fn report_and_clear(&mut self) {
+        if self.samples.is_empty() {
+            return;
+        }
+        let frame_interval =
+            duration_distribution(self.samples.iter().map(|sample| sample.frame_interval));
+        let simulation_elapsed =
+            duration_distribution(self.samples.iter().map(|sample| sample.simulation_elapsed));
+        let render_elapsed =
+            duration_distribution(self.samples.iter().map(|sample| sample.render_elapsed));
+        let frame_work_elapsed =
+            duration_distribution(self.samples.iter().map(|sample| sample.frame_work_elapsed));
+        tracing::info!(
+            samples = self.samples.len(),
+            frame_interval_p50_ms = frame_interval.p50_ms,
+            frame_interval_p95_ms = frame_interval.p95_ms,
+            frame_interval_max_ms = frame_interval.max_ms,
+            frame_interval_mean_ms = frame_interval.mean_ms,
+            simulation_elapsed_p50_ms = simulation_elapsed.p50_ms,
+            simulation_elapsed_p95_ms = simulation_elapsed.p95_ms,
+            simulation_elapsed_max_ms = simulation_elapsed.max_ms,
+            simulation_elapsed_mean_ms = simulation_elapsed.mean_ms,
+            render_elapsed_p50_ms = render_elapsed.p50_ms,
+            render_elapsed_p95_ms = render_elapsed.p95_ms,
+            render_elapsed_max_ms = render_elapsed.max_ms,
+            render_elapsed_mean_ms = render_elapsed.mean_ms,
+            frame_work_elapsed_p50_ms = frame_work_elapsed.p50_ms,
+            frame_work_elapsed_p95_ms = frame_work_elapsed.p95_ms,
+            frame_work_elapsed_max_ms = frame_work_elapsed.max_ms,
+            frame_work_elapsed_mean_ms = frame_work_elapsed.mean_ms,
+            "runtime frame profile window (host elapsed time; may include presentation wait; not GPU execution time)"
+        );
+        self.samples.clear();
+    }
+}
+
+fn duration_distribution(values: impl Iterator<Item = Duration>) -> DurationDistribution {
+    let mut values: Vec<_> = values.collect();
+    if values.is_empty() {
+        return DurationDistribution::default();
+    }
+    values.sort_unstable();
+    let total: Duration = values.iter().copied().sum();
+    let percentile_index = |percentile: usize| {
+        values
+            .len()
+            .saturating_mul(percentile)
+            .div_ceil(100)
+            .saturating_sub(1)
+    };
+    let milliseconds = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+    DurationDistribution {
+        p50_ms: milliseconds(values[percentile_index(50)]),
+        p95_ms: milliseconds(values[percentile_index(95)]),
+        max_ms: milliseconds(*values.last().expect("non-empty duration samples")),
+        mean_ms: milliseconds(total) / values.len() as f64,
+    }
+}
+
 struct GameRuntime {
     simulation: RuntimeSimulation,
     window: Option<Window>,
@@ -321,6 +418,8 @@ struct GameRuntime {
     frame_count: u64,
     presented_frame_count: u64,
     minimized: bool,
+    profile_frames: bool,
+    frame_timing: FrameTimingWindow,
     asset_cache: AssetCache<GltfImport>,
     scene_meshes: Option<VulkanSceneMeshes>,
     pbr_environment: Option<PbrEnvironment>,
@@ -332,6 +431,7 @@ struct GameRuntime {
 
 impl GameRuntime {
     fn new(mut config: LaunchConfig) -> Result<Self, String> {
+        let profile_frames = config.profile_frames;
         if let Some(package_directory) = config.package.take() {
             let package = resolve_game_package(&package_directory)?;
             tracing::info!(
@@ -425,6 +525,8 @@ impl GameRuntime {
             frame_count: 0,
             presented_frame_count: 0,
             minimized: false,
+            profile_frames,
+            frame_timing: FrameTimingWindow::default(),
             asset_cache,
             scene_meshes: None,
             pbr_environment: None,
@@ -596,6 +698,7 @@ impl PlatformApplication for GameRuntime {
                         "runtime scripts reported diagnostics"
                     );
                 }
+                let render_started = Instant::now();
                 if let Some(renderer) = self.renderer.as_mut() {
                     let (frame_result, draw_count) = if self.material_textures_uploaded {
                         if let (Some(camera), Some(meshes)) =
@@ -683,11 +786,24 @@ impl PlatformApplication for GameRuntime {
                         WindowFrameResult::Suspended | WindowFrameResult::Skipped => {}
                     }
                 }
+                let render_elapsed_time = render_started.elapsed();
+                let frame_work_elapsed_time = frame_started.elapsed();
+                if self.profile_frames
+                    && self.frame_timing.record(FrameTimingSample {
+                        frame_interval: elapsed,
+                        simulation_elapsed: simulation_time,
+                        render_elapsed: render_elapsed_time,
+                        frame_work_elapsed: frame_work_elapsed_time,
+                    })
+                {
+                    self.frame_timing.report_and_clear();
+                }
                 tracing::trace!(
                     frame = self.frame_count,
                     frame_interval_ms = elapsed.as_secs_f64() * 1_000.0,
-                    simulation_cpu_ms = simulation_time.as_secs_f64() * 1_000.0,
-                    frame_work_cpu_ms = frame_started.elapsed().as_secs_f64() * 1_000.0,
+                    simulation_elapsed_ms = simulation_time.as_secs_f64() * 1_000.0,
+                    render_elapsed_ms = render_elapsed_time.as_secs_f64() * 1_000.0,
+                    frame_work_elapsed_ms = frame_work_elapsed_time.as_secs_f64() * 1_000.0,
                     "runtime frame timing"
                 );
             }
@@ -735,6 +851,9 @@ impl PlatformApplication for GameRuntime {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.profile_frames {
+            self.frame_timing.report_and_clear();
+        }
         let diagnostics = self.simulation.shutdown();
         tracing::info!(
             simulation_frames = self.frame_count,
@@ -757,6 +876,7 @@ fn print_help() {
            z-ideal-runtime-app [--scene <scene.zscene>] [--scripts <cooked-package-directory>] [--audio <cooked-audio-directory>]
            z-ideal-runtime-app --package <game-package-directory>
            z-ideal-runtime-app --validate-package <game-package-directory>
+           z-ideal-runtime-app [launch options] --profile-frames
            z-ideal-runtime-app --help
 
          Options:
@@ -768,6 +888,8 @@ fn print_help() {
                       --scene, --scripts, or --audio.
            --validate-package  Verify package files and target compatibility, then exit without
                                opening a window, Vulkan device, or audio device.
+           --profile-frames    Report host-side elapsed-time distributions every 300 frames and on exit.
+                               Process CPU consumption and GPU execution time are not measured.
 "
     );
 }
@@ -856,8 +978,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        GameRuntime, LaunchConfig, MAX_RUNTIME_IMPORTED_PAYLOAD_BYTES, MAX_RUNTIME_SCENE_ASSETS,
-        MAX_RUNTIME_SCENE_BYTES, add_runtime_payload_bytes, imported_payload_bytes,
+        FrameTimingSample, FrameTimingWindow, GameRuntime, LaunchConfig,
+        MAX_RUNTIME_IMPORTED_PAYLOAD_BYTES, MAX_RUNTIME_SCENE_ASSETS, MAX_RUNTIME_SCENE_BYTES,
+        add_runtime_payload_bytes, duration_distribution, imported_payload_bytes,
         load_scene_assets, read_scene_bytes, resolve_game_package, runtime_gltf_import_options,
         scene_project_root, validate_game_package_target,
     };
@@ -1083,6 +1206,7 @@ mod tests {
                 audio: Some("build/audio".into()),
                 package: None,
                 validate_package: None,
+                profile_frames: false,
             }
         );
     }
@@ -1168,6 +1292,7 @@ mod tests {
                 audio: None,
                 package: Some("release/game".into()),
                 validate_package: None,
+                profile_frames: false,
             }
         );
     }
@@ -1183,8 +1308,43 @@ mod tests {
                 audio: None,
                 package: None,
                 validate_package: Some("release/game".into()),
+                profile_frames: false,
             }
         );
+    }
+
+    #[test]
+    fn parses_frame_profiling_flag_and_rejects_duplicates() {
+        let config = LaunchConfig::parse(args(&["--package", "release/game", "--profile-frames"]))
+            .expect("parse package profiling option");
+        assert!(config.profile_frames);
+        assert_eq!(config.package.as_deref(), Some(Path::new("release/game")));
+        assert!(
+            LaunchConfig::parse(args(&["--profile-frames", "--profile-frames"]))
+                .expect_err("duplicate profiling flags must fail")
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
+    fn frame_timing_distribution_reports_percentiles_and_mean() {
+        let distribution = duration_distribution((1..=100).map(Duration::from_millis));
+        assert_eq!(distribution.p50_ms, 50.0);
+        assert_eq!(distribution.p95_ms, 95.0);
+        assert_eq!(distribution.max_ms, 100.0);
+        assert_eq!(distribution.mean_ms, 50.5);
+    }
+
+    #[test]
+    fn frame_profile_window_is_bounded_to_300_samples() {
+        let mut window = FrameTimingWindow::default();
+        for _ in 0..FrameTimingWindow::CAPACITY - 1 {
+            assert!(!window.record(FrameTimingSample::default()));
+        }
+        assert!(window.record(FrameTimingSample::default()));
+        assert_eq!(window.samples.len(), FrameTimingWindow::CAPACITY);
+        window.report_and_clear();
+        assert!(window.samples.is_empty());
     }
 
     #[test]
@@ -1201,6 +1361,9 @@ mod tests {
                 "scene.zscene"
             ]))
             .is_err()
+        );
+        assert!(
+            LaunchConfig::parse(args(&["--validate-package", "game", "--profile-frames"])).is_err()
         );
     }
 

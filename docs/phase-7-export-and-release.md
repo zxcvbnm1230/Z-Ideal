@@ -57,9 +57,14 @@ not describe them as signatures.
    missing files, modified files, traversal, and symlink escapes.
 5. **Release hardening — initial slice implemented:** runtime startup records
    version/OS/architecture/profile and panic diagnostics preserve both tracing
-   context and the default panic report; cargo-deny policy runs in CI. Final
-   native dependency review, reproducible artifact comparison, and platform
-   launch validation remain release gates.
+   context and the default panic report. The runtime's opt-in `--profile-frames`
+   mode reports bounded 300-frame wall-clock elapsed-time distributions for
+   frame interval, simulation, render submission/presentation, and total frame
+   work. Measurements may include presentation waits; they do not measure
+   process CPU consumption or GPU execution time. Cargo-deny policy runs in CI.
+   Representative performance baselines, GPU timestamp profiling, final native
+   dependency review, reproducible artifact comparison, and platform GUI launch
+   validation remain release gates.
 
 ## Implemented: game-package manifest contract
 
@@ -113,9 +118,11 @@ directory without overwriting existing output.
    symlink rejection are covered by package tests. The positive launch smoke
    test runs in Vulkan CI on Linux. Windows/macOS launch validation remains open.
 5. **Release hardening — initial slice implemented:** startup build metadata,
-   panic diagnostics, cargo-deny policy, and cross-platform CI are in place;
-   final native dependency review, profiling measurements, and reproducible
-   artifact comparison, legal review of the declared dual-license distribution remain open.
+   panic diagnostics, opt-in host-side elapsed-time frame distributions,
+   cargo-deny policy, and cross-platform CI are in place. Representative
+   performance baselines, GPU timestamp profiling, final native dependency
+   review, reproducible artifact comparison, and legal review of the declared
+   dual-license distribution remain open.
 
 Cross-platform release executable builds now run on Ubuntu x86_64, Windows
 x86_64, macOS arm64, and macOS x86_64 CI runners. Each matrix job creates and
@@ -264,9 +271,13 @@ terminated after ten seconds, so this verifies clean-room startup and rendering
 but is not a long-duration stability test.
 
 The runtime now logs version, OS, architecture, and build profile at startup.
-Trace-level frame instrumentation records frame interval, simulation CPU time,
-and total frame-work CPU time. A panic hook records panic location and payload
-through tracing while preserving the platform's default panic output.
+Trace-level frame instrumentation records host-side elapsed time for the frame
+interval, simulation, render submission/presentation, and total frame work. The
+opt-in `--profile-frames` mode summarizes these wall-clock measurements every
+300 frames and on event-loop exit; presentation waits may be included, and the
+measurements do not represent process CPU consumption or GPU execution time.
+A panic hook records panic location and payload through tracing while
+preserving the platform's default panic output.
 
 
 ## Dependency and license policy
@@ -536,3 +547,33 @@ These are direct linked-dependency inventories only. They do not enumerate
 libraries loaded later through dlopen/LoadLibrary; the Vulkan loader and Linux
 window-system backends are covered separately above. macOS Intel release
 compilation was still running when this note was written.
+
+
+Validation rerun for commit 2a23691 — 2026-12-02:
+- GitHub CI quality passed on Ubuntu 24.04, Windows, and macOS; formatting,
+  workspace Clippy, workspace tests, and documentation all passed.
+- Dependency/license policy passed.
+- Native platform validation passed on Ubuntu 24.04, Windows 2025, and macOS
+  15 Intel. Native audio crate and device-lifecycle checks passed on Windows
+  and macOS Intel; those hardware-backed steps were skipped on Ubuntu.
+- Vulkan validation passed: lavapipe offscreen/readback, runtime renderer
+  checks, Wayland presentation, and relocated packaged-runtime clean-room
+  launch.
+- All four release matrix jobs passed: Linux x86_64, Windows x86_64, macOS
+  arm64, and macOS x86_64. Each built the editor/runtime/exporter, passed the
+  Python packaging tests, generated and verified the SHA-256 manifest, created
+  and verified the ZIP archive, passed relocated headless package validation,
+  and uploaded its artifacts.
+- These results establish cross-platform compilation, archive integrity, and
+  headless package startup. They do not establish GUI/Vulkan/audio launch on
+  Windows or macOS, complete recursive native dependency closure, reproducible
+  binary builds, or signing/notarization.
+
+Local frame-profiling validation — 2026-12-02:
+- A relocated release package was launched with `--profile-frames` on the
+  NVIDIA GeForce 940MX. It presented the glTF PBR scene and emitted three
+  complete 300-frame host-elapsed timing summaries before shutdown.
+- The summaries reported frame interval, simulation, render submission/
+  presentation, and total frame-work p50/p95/maximum/mean values. This is a
+  functional smoke check on one Linux GPU, not a representative performance
+  baseline or GPU execution-time measurement.
