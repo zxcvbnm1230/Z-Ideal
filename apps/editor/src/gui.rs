@@ -2018,7 +2018,25 @@ impl EditorApp {
             self.status = Some("Save or load a scene before exporting a game package.".to_owned());
             return;
         };
-        let relative_scene = match scene_path.strip_prefix(&self.project_root) {
+        // Compare canonical paths: on macOS, for example, the temporary
+        // directory may be addressed through /var while canonicalize returns
+        // /private/var. A lexical prefix check incorrectly treats those paths
+        // as unrelated even though they refer to the same project.
+        let canonical_project_root = match self.project_root.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = Some(format!("Could not resolve the project directory: {error}"));
+                return;
+            }
+        };
+        let canonical_scene_path = match scene_path.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = Some(format!("Could not resolve the current scene: {error}"));
+                return;
+            }
+        };
+        let relative_scene = match canonical_scene_path.strip_prefix(&canonical_project_root) {
             Ok(path) => path.to_string_lossy().replace('\\', "/"),
             Err(_) => {
                 self.status =
@@ -2047,7 +2065,7 @@ impl EditorApp {
         };
         let options = GamePackageBuildOptions {
             game_name: self.export_game_name.trim().to_owned(),
-            project_root: self.project_root.clone(),
+            project_root: canonical_project_root,
             entry_scene: relative_scene,
             runtime_executable: resolve_path(&self.export_runtime_path),
             target_os: std::env::consts::OS.to_owned(),
@@ -4404,9 +4422,18 @@ mod tests {
             std::process::id(),
             NEXT_EXPORT_TEST.fetch_add(1, Ordering::Relaxed)
         ));
-        let project = root.join("project");
-        std::fs::create_dir_all(project.join("assets/scenes"))
+        let project_storage = root.join("project-storage");
+        std::fs::create_dir_all(project_storage.join("assets/scenes"))
             .expect("create project scene folder");
+        #[cfg(unix)]
+        let project = {
+            let alias = root.join("project");
+            std::os::unix::fs::symlink(&project_storage, &alias)
+                .expect("create project-root symlink alias");
+            alias
+        };
+        #[cfg(windows)]
+        let project = project_storage.clone();
         let runtime = root.join("z-ideal-runtime-app");
         std::fs::write(&runtime, b"runtime test executable").expect("write runtime fixture");
         let mut app = EditorApp::new().expect("initialize editor app");

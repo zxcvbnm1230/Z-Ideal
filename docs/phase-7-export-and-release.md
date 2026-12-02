@@ -423,3 +423,29 @@ Latest validation after headless-mode integration — 2026-12-02:
 - Linux x86_64 release Vulkan clean-room smoke: passed; the packaged runtime imported the glTF fixture and presented its first PBR frame on NVIDIA GeForce 940MX.
 - Linux release ZIP generation and archive verification: passed; extracted embedded verifier also passed.
 - git diff --check: passed.
+
+
+## Cross-platform CI follow-up — 2026-12-02
+
+The first GitHub validation run for commit 698e5bfc exposed a portability bug in
+the editor export path. The saved scene path was canonicalized while the
+project root retained its original spelling. On macOS this can differ through
+the /var to /private/var alias; on Windows canonical path casing can also
+differ. A lexical Path::strip_prefix therefore rejected a scene that was
+inside the project. Export now canonicalizes both paths, checks containment
+against those canonical paths, and passes the canonical project root into the
+package builder. The editor export regression test now creates a project-root
+symlink alias on Unix so the path-normalization case remains covered.
+
+Local Linux validation after the fix:
+- cargo test -p z-ideal-editor-app --all-features: 58 passed, 1 ignored.
+- The focused graphical_export_builds_verified_package_from_saved_scene test
+  passed with a symlink-aliased project root.
+- cargo clippy -p z-ideal-editor-app --all-targets --all-features -- -D warnings:
+  passed.
+- git diff --check: passed before this documentation update.
+
+The original GitHub runs for commit 698e5bfc failed the editor export test on
+Windows, macOS Apple Silicon, and macOS Intel because they predate this fix.
+The correction must be pushed and the cross-platform workflows rerun before
+those platforms can be marked validated.
