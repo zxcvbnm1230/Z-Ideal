@@ -22,6 +22,7 @@ mod image;
 mod memory;
 mod mesh;
 mod pipeline;
+mod pipeline_cache;
 mod pipeline_layout;
 mod render_pass;
 mod sampler;
@@ -30,6 +31,7 @@ mod surface;
 mod swapchain;
 mod sync;
 mod texture;
+mod viewport;
 mod window_renderer;
 
 pub use acceleration::{BvhError, BvhNode, CpuBvh, Ray, RayHit, Triangle};
@@ -44,7 +46,7 @@ pub use descriptor::{
     DescriptorPoolConfig, DescriptorPoolConfigError, DescriptorPoolSize, DescriptorResourceLease,
     DescriptorResourceWrite, DescriptorSetLayoutConfig, DescriptorSetLeaseRef,
     ImageDescriptorWrite, SamplerDescriptorWrite, VulkanDescriptorPool, VulkanDescriptorSet,
-    VulkanDescriptorSetLayout,
+    VulkanDescriptorSetLayout, VulkanDescriptorSetOwned,
 };
 pub use environment::{
     EnvironmentCubeError, EnvironmentCubeFace, EnvironmentCubeMap, EnvironmentLightingMaps,
@@ -56,7 +58,8 @@ pub use hdr::{HDR_COLOR_FORMAT, HdrTargetError, VulkanHdrColorTarget};
 pub use image::{ImageConfig, ImageViewConfig, VulkanImage, VulkanImageView};
 pub use mesh::{MeshDrawError, MeshGpu, MeshUploadError, MeshVertex};
 pub use pipeline::VulkanComputePipeline;
-pub use pipeline_layout::VulkanPipelineLayout;
+pub use pipeline_cache::VulkanPipelineCache;
+pub use pipeline_layout::{PipelineLayoutSetLayout, VulkanPipelineLayout};
 pub use render_pass::{
     RenderPassAttachmentConfig, RenderPassAttachmentReference, RenderPassConfig,
     RenderPassDependency, RenderPassSubpassConfig, VulkanFramebuffer, VulkanRenderPass,
@@ -71,6 +74,10 @@ pub use surface::VulkanSurface;
 pub use swapchain::{AcquireResult, PresentResult, SwapchainConfig, VulkanSwapchain};
 pub use sync::{FenceConfig, FenceWaitResult, VulkanFence, VulkanSemaphore};
 pub use texture::{TextureColorSpace, TextureUploadError, VulkanTexture2D};
+pub use viewport::{
+    MAX_VIEWPORT_READBACK_BYTES, ViewportPixels, VulkanOffscreenSceneRecorder,
+    VulkanOffscreenTarget,
+};
 pub use window_renderer::{VulkanWindowRenderer, WindowFrameRecorder, WindowFrameResult};
 
 /// Stable package identifier.

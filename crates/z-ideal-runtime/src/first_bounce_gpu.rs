@@ -108,14 +108,14 @@ pub enum FirstBounceGpuError {
 
 /// Reusable Vulkan first-bounce compute pipeline.
 pub struct VulkanFirstBounceRenderer<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanFirstBounceRenderer<'pipeline, 'layouts, 'device> {
     /// Creates the pipeline for the eight-storage-buffer shader interface.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, FirstBounceGpuError> {
         Ok(Self {

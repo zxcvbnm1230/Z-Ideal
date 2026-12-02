@@ -43,6 +43,7 @@ winit = "=0.30.13"
 eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "glow", "wayland"] }
 boxddd = "=0.4.0"
 mlua = { version = "=0.12.3", default-features = false, features = ["lua54", "vendored"] }
+maudio = { version = "=0.1.16", features = ["vorbis"] }
 z-ideal-math = { path = "crates/z-ideal-math" }
 
 [profile.dev]

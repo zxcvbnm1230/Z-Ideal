@@ -1,5 +1,9 @@
 //! Deterministic GLSL-to-SPIR-V compilation and shader interface reflection.
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use ash::vk;
 
@@ -130,7 +134,8 @@ impl CompiledShader {
 
 /// Owns a Vulkan shader module and its reflected entry-point interface.
 pub struct VulkanShaderModule<'device> {
-    pub(super) device: &'device VulkanDevice,
+    pub(super) device: Arc<VulkanDevice>,
+    _device_lifetime: PhantomData<&'device VulkanDevice>,
     handle: vk::ShaderModule,
     reflection: ShaderReflection,
 }
@@ -141,7 +146,15 @@ impl<'device> VulkanShaderModule<'device> {
         device: &'device VulkanDevice,
         compiled: CompiledShader,
     ) -> Result<Self, VulkanError> {
-        Self::create(device, &compiled.spirv, compiled.reflection)
+        Self::create(device.shared_owner()?, &compiled.spirv, compiled.reflection)
+    }
+
+    /// Creates a shader module that retains shared ownership of its logical device.
+    pub fn new_owned(
+        device: &VulkanDevice,
+        compiled: CompiledShader,
+    ) -> Result<VulkanShaderModule<'static>, VulkanError> {
+        VulkanShaderModule::create(device.shared_owner()?, &compiled.spirv, compiled.reflection)
     }
 
     /// Creates a Vulkan shader module from precompiled SPIR-V words and reflects them.
@@ -155,11 +168,11 @@ impl<'device> VulkanShaderModule<'device> {
         stage: ShaderStage,
     ) -> Result<Self, VulkanError> {
         let reflection = reflect_spirv(spirv, stage)?;
-        Self::create(device, spirv, reflection)
+        Self::create(device.shared_owner()?, spirv, reflection)
     }
 
     fn create(
-        device: &'device VulkanDevice,
+        device: Arc<VulkanDevice>,
         spirv: &[u32],
         reflection: ShaderReflection,
     ) -> Result<Self, VulkanError> {
@@ -177,6 +190,7 @@ impl<'device> VulkanShaderModule<'device> {
         };
         Ok(Self {
             device,
+            _device_lifetime: PhantomData,
             handle,
             reflection,
         })

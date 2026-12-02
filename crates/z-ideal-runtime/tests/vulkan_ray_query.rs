@@ -2873,7 +2873,14 @@ fn bvh_ray_query_and_first_bounce_compute_match_cpu_reference() {
                 "continuation ray must retain its 32-byte BVH ray ABI"
             );
         } else {
-            assert_eq!(&next_ray_bytes[index * 32..(index + 1) * 32], &[0_u8; 32]);
+            // Inactive fixed-index slots carry the finite +Z sentinel used by
+            // later bounce dispatches; zero throughput keeps the path inactive.
+            let inactive_ray = &next_ray_bytes[index * 32..(index + 1) * 32];
+            let one = 1.0_f32.to_ne_bytes();
+            assert_eq!(&inactive_ray[..16], &[0_u8; 16]);
+            assert_eq!(&inactive_ray[16..24], &[0_u8; 8]);
+            assert_eq!(&inactive_ray[24..28], &one);
+            assert_eq!(&inactive_ray[28..32], &one);
         }
     }
 
@@ -2990,7 +2997,11 @@ fn bvh_ray_query_and_first_bounce_compute_match_cpu_reference() {
     // Exercise the GPU Russian-roulette stage with one survivor, one
     // terminated path, and one already-inactive slot.
     let mut roulette_ray_bytes = encode_query_rays(&rays);
-    roulette_ray_bytes[64..96].fill(0);
+    roulette_ray_bytes[64..80].fill(0);
+    roulette_ray_bytes[80..88].fill(0);
+    let one = 1.0_f32.to_ne_bytes();
+    roulette_ray_bytes[88..92].copy_from_slice(&one);
+    roulette_ray_bytes[92..96].copy_from_slice(&one);
     let mut roulette_input_rays = VulkanBuffer::new(
         &device,
         BufferConfig {
@@ -3334,11 +3345,14 @@ fn bvh_ray_query_and_first_bounce_compute_match_cpu_reference() {
                 Some(expected)
             );
         } else {
-            assert_eq!(
-                &roulette_ray_results[index * 32..(index + 1) * 32],
-                &[0_u8; 32],
-                "terminated or inactive paths must clear their rays"
-            );
+            // Terminated and already-inactive paths retain the finite +Z
+            // sentinel so later fixed-index stages can safely validate them.
+            let inactive_ray = &roulette_ray_results[index * 32..(index + 1) * 32];
+            let one = 1.0_f32.to_ne_bytes();
+            assert_eq!(&inactive_ray[..16], &[0_u8; 16]);
+            assert_eq!(&inactive_ray[16..24], &[0_u8; 8]);
+            assert_eq!(&inactive_ray[24..28], &one);
+            assert_eq!(&inactive_ray[28..32], &one);
             assert_eq!(throughput_record, &[0_u8; 16]);
         }
     }

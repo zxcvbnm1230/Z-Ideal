@@ -5,53 +5,97 @@ use crate::{
     DescriptorSetLayoutConfig, ShaderReflection, VulkanDescriptorSetLayout, VulkanDevice,
     VulkanError, api_error,
 };
+use std::sync::Arc;
 
-/// Owns a Vulkan pipeline layout and borrows all descriptor-set layouts it uses.
+/// A descriptor-set layout signature retained by a pipeline layout.
+#[derive(Debug, Clone)]
+pub struct PipelineLayoutSetLayout {
+    handle: vk::DescriptorSetLayout,
+    config: DescriptorSetLayoutConfig,
+}
+
+impl PipelineLayoutSetLayout {
+    /// Returns the descriptor-set layout handle used to create the pipeline layout.
+    #[must_use]
+    pub const fn handle(&self) -> vk::DescriptorSetLayout {
+        self.handle
+    }
+
+    /// Returns the validated descriptor binding signature.
+    #[must_use]
+    pub const fn config(&self) -> &DescriptorSetLayoutConfig {
+        &self.config
+    }
+}
+
+/// Owns a Vulkan pipeline layout and a device reference independent of source layouts.
 ///
-/// The Rust lifetime prevents a referenced descriptor-set layout from being
-/// destroyed before this pipeline layout. Recorded command buffers retain pipelines
-/// and layouts through their submission fences, so ordinary destruction does not
-/// require a device-wide idle wait.
-pub struct VulkanPipelineLayout<'layouts, 'device> {
-    pub(super) device: &'device VulkanDevice,
+/// Vulkan copies descriptor-set layout definitions into the pipeline layout at
+/// creation. This wrapper retains their handles and signatures for compatibility
+/// checks; descriptor-set layouts themselves must still outlive descriptor sets
+/// allocated from them.
+pub struct VulkanPipelineLayout {
+    pub(super) device: Arc<VulkanDevice>,
     handle: vk::PipelineLayout,
-    set_layouts: Vec<&'layouts VulkanDescriptorSetLayout<'device>>,
+    set_layouts: Vec<PipelineLayoutSetLayout>,
     push_constant_ranges: Vec<vk::PushConstantRange>,
 }
 
-impl<'layouts, 'device> VulkanPipelineLayout<'layouts, 'device> {
+impl VulkanPipelineLayout {
     /// Creates a pipeline layout from descriptor-set layouts and push-constant ranges.
     pub fn new(
-        device: &'device VulkanDevice,
-        set_layouts: &[&'layouts VulkanDescriptorSetLayout<'device>],
+        device: &VulkanDevice,
+        set_layouts: &[&VulkanDescriptorSetLayout<'_>],
         push_constant_ranges: &[vk::PushConstantRange],
-    ) -> Result<Self, VulkanError> {
+    ) -> Result<VulkanPipelineLayout, VulkanError> {
+        Self::create(device, set_layouts, push_constant_ranges)
+    }
+
+    /// Creates a pipeline layout with shared device ownership and no Rust borrow of
+    /// the source descriptor-set layout wrappers.
+    pub fn new_owned(
+        device: Arc<VulkanDevice>,
+        set_layouts: &[&VulkanDescriptorSetLayout<'_>],
+        push_constant_ranges: &[vk::PushConstantRange],
+    ) -> Result<VulkanPipelineLayout, VulkanError> {
+        Self::create(device.as_ref(), set_layouts, push_constant_ranges)
+    }
+
+    fn create(
+        device: &VulkanDevice,
+        set_layouts: &[&VulkanDescriptorSetLayout<'_>],
+        push_constant_ranges: &[vk::PushConstantRange],
+    ) -> Result<VulkanPipelineLayout, VulkanError> {
         if set_layouts
             .iter()
-            .any(|layout| !std::ptr::eq(device, layout.device))
+            .any(|layout| !std::ptr::eq(device, layout.device.as_ref()))
         {
             return Err(VulkanError::PipelineLayoutDeviceMismatch);
         }
         validate_push_constant_ranges(push_constant_ranges, device.max_push_constants_size)?;
-
         let raw_layouts: Vec<_> = set_layouts.iter().map(|layout| layout.handle()).collect();
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&raw_layouts)
             .push_constant_ranges(push_constant_ranges);
-
-        // SAFETY: The device and every descriptor-set layout remain live for the
-        // returned wrapper's lifetime; both input arrays live through this call.
+        let device_owner = device.shared_owner()?;
+        // SAFETY: The device is retained and all source layouts/input arrays remain
+        // live through the Vulkan creation call.
         let handle = unsafe {
             device
                 .handle
                 .create_pipeline_layout(&info, None)
                 .map_err(|error| api_error("create Vulkan pipeline layout", error))?
         };
-
-        Ok(Self {
-            device,
+        Ok(VulkanPipelineLayout {
+            device: device_owner,
             handle,
-            set_layouts: set_layouts.to_vec(),
+            set_layouts: set_layouts
+                .iter()
+                .map(|layout| PipelineLayoutSetLayout {
+                    handle: layout.handle(),
+                    config: layout.config().clone(),
+                })
+                .collect(),
             push_constant_ranges: push_constant_ranges.to_vec(),
         })
     }
@@ -62,9 +106,9 @@ impl<'layouts, 'device> VulkanPipelineLayout<'layouts, 'device> {
         self.handle
     }
 
-    /// Returns the descriptor-set layouts retained by this pipeline layout.
+    /// Returns retained descriptor-set layout handles and binding signatures.
     #[must_use]
-    pub fn set_layouts(&self) -> &[&'layouts VulkanDescriptorSetLayout<'device>] {
+    pub fn set_layouts(&self) -> &[PipelineLayoutSetLayout] {
         &self.set_layouts
     }
 
@@ -82,16 +126,15 @@ impl<'layouts, 'device> VulkanPipelineLayout<'layouts, 'device> {
         let layouts: Vec<_> = self
             .set_layouts
             .iter()
-            .map(|layout| layout.config())
+            .map(|layout| &layout.config)
             .collect();
         validate_shader_interface(reflection, &layouts, &self.push_constant_ranges)
     }
 }
 
-impl Drop for VulkanPipelineLayout<'_, '_> {
+impl Drop for VulkanPipelineLayout {
     fn drop(&mut self) {
-        // SAFETY: Pipeline wrappers and recorded command buffers borrow this layout until
-        // submission completion; raw Vulkan users synchronize manually.
+        // SAFETY: The wrapper uniquely owns the pipeline layout and retains its device.
         unsafe {
             self.device
                 .handle

@@ -5,20 +5,21 @@ use crate::{VulkanError, VulkanPipelineLayout, VulkanShaderModule, api_error};
 
 /// Owns a compute pipeline and retains its pipeline layout and shader module.
 pub struct VulkanComputePipeline<'pipeline, 'layouts, 'device> {
-    pub(super) device: &'device crate::VulkanDevice,
+    pub(super) device: std::sync::Arc<crate::VulkanDevice>,
     handle: vk::Pipeline,
     pub(super) layout_handle: vk::PipelineLayout,
-    _layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    _layout: &'pipeline VulkanPipelineLayout,
     _shader: &'pipeline VulkanShaderModule<'device>,
+    _layout_lifetime: std::marker::PhantomData<&'layouts ()>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanComputePipeline<'pipeline, 'layouts, 'device> {
     /// Creates a compute pipeline after validating the shader against its layout.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, VulkanError> {
-        if !std::ptr::eq(layout.device, shader.device) {
+        if !std::ptr::eq(layout.device.as_ref(), shader.device.as_ref()) {
             return Err(VulkanError::ShaderModuleDeviceMismatch);
         }
         if shader.reflection().stage != crate::ShaderStage::Compute {
@@ -61,11 +62,12 @@ impl<'pipeline, 'layouts, 'device> VulkanComputePipeline<'pipeline, 'layouts, 'd
         };
 
         Ok(Self {
-            device: layout.device,
+            device: layout.device.clone(),
             handle,
             layout_handle: layout.handle(),
             _layout: layout,
             _shader: shader,
+            _layout_lifetime: std::marker::PhantomData,
         })
     }
 
@@ -75,7 +77,7 @@ impl<'pipeline, 'layouts, 'device> VulkanComputePipeline<'pipeline, 'layouts, 'd
     /// merely supplying a structurally similar layout is not sufficient when
     /// push-constant ranges or descriptor-set compatibility differ.
     #[must_use]
-    pub const fn layout(&self) -> &'pipeline VulkanPipelineLayout<'layouts, 'device> {
+    pub const fn layout(&self) -> &'pipeline VulkanPipelineLayout {
         self._layout
     }
 

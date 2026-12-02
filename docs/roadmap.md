@@ -49,7 +49,7 @@ This is a dependency-ordered roadmap, not a claim that these systems are already
 
 ## Phase 5 — Physics and Lua
 
-**In progress.** See [Phase 5 implementation notes](phase-5-physics-and-lua.md).
+**Complete and validated.** See [Phase 5 implementation notes](phase-5-physics-and-lua.md) and the [public API coverage audit](phase-5-api-coverage.md).
 - Box3D adapter, collider/body components, queries and events.
 - Fixed-step simulation.
 - Lua VM, script assets, lifecycle, entity/component API.
@@ -57,12 +57,49 @@ This is a dependency-ordered roadmap, not a claim that these systems are already
 
 **Exit gate:** every public physics and Lua API path covered by automated tests.
 
+This gate is met: the method-by-method audit maps the public physics, scripting,
+and callback-scoped Lua surface to focused positive and invalid-input tests; the
+full workspace formatting, Clippy, and test gates pass. Hardware-gated packaged
+PBR descriptor reuse is additionally covered by an explicitly run Vulkan
+validation test. Cross-platform CI is configured for Ubuntu 24.04, Windows, and
+macOS; this local validation run was performed on Linux/NVIDIA.
+
 ## Phase 6 — Audio and editor
+
+**In progress.** See [Phase 6 implementation notes](phase-6-audio-and-editor.md).
+
 - miniaudio device and resource lifecycle.
 - Spatial audio components.
 - Editor hierarchy, inspector, viewport, gizmos, asset browser and play mode.
 
-**Exit gate:** editor authoring workflow integration tests and stable play/stop state restoration.
+The audio device/mixer, bounded in-memory decoding and decoded-clip cache,
+serialized listener/emitter components, editor inspector integration, and
+transform-driven spatial runtime emitter-to-voice synchronization are
+implemented. Audio source importing, versioned package cooking, and verified
+runtime manifest loading are also implemented. The Assets panel discovers
+supported audio files and persists metadata in `.z-ideal/asset-catalog.json`;
+the `watch-audio` command publishes immutable package generations after
+debounced fingerprint changes. During Play, the editor automatically mounts
+verified watcher generations, retries device-open or mount failures, and prunes
+old completed packages while preserving recent, active, and pending generations.
+The editor has Move/Rotate/Scale pointer gizmo modes, World/Local Move and
+Rotate spaces, sampled rotation rings with nearest-curve tangent dragging, and
+single-transaction undo/redo. Hierarchy-parented pointer drags have regression
+coverage. Transform-driven spatial mixing uses deterministic active-listener
+selection, world-space linear attenuation, and listener-relative stereo balance.
+The Vulkan RGBA8 offscreen readback, packaged PBR offscreen renderer, and egui
+CPU texture-upload path are integrated: the editor owns a headless Vulkan device,
+persistent PBR/material/mesh resources, and a resize-aware offscreen target, then
+renders selected glTF scenes into the egui texture. The PBR scene pixel test
+passes on the local Vulkan ICD with validation enabled. Readback is synchronous
+and UI-thread-bound, so asynchronous frame pipelining and interactive visual
+inspection remain. The Assets panel supports filename search and type filters in
+addition to scene opening, glTF import, and audio registration. General CI and
+native-platform CI now pass across Ubuntu, Windows 2025, and macOS (Apple Silicon
+and Intel); native audio device lifecycle smoke tests pass on Windows and Intel
+macOS. Physical-device output checks remain manual.
+
+**Exit gate:** editor authoring and PBR viewport pixel tests and stable play/stop state restoration (passing); Windows/macOS native audio CI (passing); interactive GUI visual inspection and physical-device audio output checks (remaining).
 
 ## Phase 7 — Export and release hardening
 - Asset cooking and runtime manifest.

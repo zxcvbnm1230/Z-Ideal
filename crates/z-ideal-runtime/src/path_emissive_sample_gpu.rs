@@ -193,14 +193,14 @@ pub fn decode_path_emissive_sample(
 
 /// Reusable Vulkan compute pipeline for emitter sampling.
 pub struct VulkanPathEmissiveSampler<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanPathEmissiveSampler<'pipeline, 'layouts, 'device> {
     /// Creates the five-storage-buffer compute pipeline.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathEmissiveSampleError> {
         Ok(Self {

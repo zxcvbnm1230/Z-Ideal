@@ -325,7 +325,8 @@ mod scene_binding_tests {
 
     #[test]
     fn host_api_budget_is_reset_for_each_lifecycle_callback() {
-        let mut script = load(
+        let mut script = ScriptInstance::load(
+            "scene_bindings.lua",
             r#"
             return {
                 start = function(self, engine)
@@ -336,7 +337,12 @@ mod scene_binding_tests {
                 end
             }
         "#,
-        );
+            ScriptConfig {
+                time_budget: std::time::Duration::from_secs(2),
+                ..ScriptConfig::default()
+            },
+        )
+        .expect("load script");
         let mut world = World::new();
         script
             .start_with_world(&mut world)

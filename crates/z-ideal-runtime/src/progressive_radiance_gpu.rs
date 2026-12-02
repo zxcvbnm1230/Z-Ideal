@@ -150,7 +150,7 @@ pub fn decode_resolved_radiance(bytes: &[u8]) -> Result<[f32; 3], ProgressiveRad
 
 /// Reusable Vulkan compute pipeline for progressive radiance accumulation.
 pub struct VulkanProgressiveRadianceAccumulator<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 
@@ -159,7 +159,7 @@ impl<'pipeline, 'layouts, 'device>
 {
     /// Creates the pipeline for three storage-buffer bindings.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, ProgressiveRadianceError> {
         Ok(Self {

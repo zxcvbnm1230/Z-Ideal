@@ -865,10 +865,8 @@ impl PathTraceDescriptorLayoutSet {
         vulkan_layouts: &'layout [VulkanDescriptorSetLayout<'layout>;
                      crate::PATH_TRACE_STAGE_COUNT],
         shaders: &[VulkanShaderModule<'layout>; crate::PATH_TRACE_STAGE_COUNT],
-    ) -> Result<
-        [VulkanPipelineLayout<'layout, 'layout>; crate::PATH_TRACE_STAGE_COUNT],
-        PathTraceDescriptorLayoutError,
-    > {
+    ) -> Result<[VulkanPipelineLayout; crate::PATH_TRACE_STAGE_COUNT], PathTraceDescriptorLayoutError>
+    {
         let mut pipeline_layouts = Vec::new();
         pipeline_layouts
             .try_reserve_exact(crate::PATH_TRACE_STAGE_COUNT)

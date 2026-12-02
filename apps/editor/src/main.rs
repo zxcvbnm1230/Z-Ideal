@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsString,
     path::PathBuf,
@@ -10,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use z_ideal_assets::ScriptBuildPipeline;
+use z_ideal_assets::{AssetUri, AudioBuildPipeline, ScriptBuildPipeline};
 use z_ideal_editor::ScriptPackageBuildScheduler;
 
 mod gui;
@@ -22,7 +23,16 @@ enum Command {
         source: PathBuf,
         output: PathBuf,
     },
+    CookAudio {
+        source: PathBuf,
+        output: PathBuf,
+    },
     WatchScripts {
+        source: PathBuf,
+        output: PathBuf,
+        debounce: Duration,
+    },
+    WatchAudio {
         source: PathBuf,
         output: PathBuf,
         debounce: Duration,
@@ -64,11 +74,39 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Command::CookAudio { source, output }) => {
+            match AudioBuildPipeline.cook(&source, &output) {
+                Ok(manifest) => {
+                    tracing::info!(
+                        source = %source.display(),
+                        output = %output.display(),
+                        audio_files = manifest.audio.len(),
+                        "cooked audio package"
+                    );
+                    println!(
+                        "Cooked {} audio files into {}",
+                        manifest.audio.len(),
+                        output.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    tracing::error!(%error, "audio package cooking failed");
+                    eprintln!("audio package build failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(Command::WatchScripts {
             source,
             output,
             debounce,
         }) => watch_scripts(source, output, debounce),
+        Ok(Command::WatchAudio {
+            source,
+            output,
+            debounce,
+        }) => watch_audio(source, output, debounce),
         Ok(Command::Launch) => {
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
@@ -126,6 +164,135 @@ fn watch_scripts(source: PathBuf, output: PathBuf, debounce: Duration) -> ExitCo
     }
 }
 
+fn watch_audio(source: PathBuf, output: PathBuf, debounce: Duration) -> ExitCode {
+    let canonical_source = match source.canonicalize() {
+        Ok(path) if path.is_dir() => path,
+        Ok(_) => {
+            eprintln!("audio source is not a directory: {}", source.display());
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("could not open audio source {}: {error}", source.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(&output) {
+        eprintln!(
+            "could not create audio package output root {}: {error}",
+            output.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let canonical_output = match output.canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!(
+                "could not resolve audio package output {}: {error}",
+                output.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    if canonical_output.starts_with(&canonical_source) {
+        eprintln!("audio package output must be outside the watched source directory");
+        return ExitCode::FAILURE;
+    }
+
+    let pipeline = AudioBuildPipeline;
+    let mut snapshot = match audio_snapshot(&pipeline, &canonical_source) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("initial audio source scan failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut generation = 1_u64;
+    while canonical_output
+        .join(format!("generation-{generation:08}"))
+        .exists()
+    {
+        generation = generation.saturating_add(1);
+    }
+    match publish_audio_generation(&pipeline, &canonical_source, &canonical_output, generation) {
+        Ok(count) => {
+            println!("Published initial audio package generation {generation} ({count} files)")
+        }
+        Err(error) => {
+            eprintln!("initial audio package build failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    generation = generation.saturating_add(1);
+    let mut pending_build: Option<Instant> = None;
+    println!(
+        "Watching audio sources in {} (poll: 2 s, debounce: {} ms). Press Ctrl-C to stop.",
+        canonical_source.display(),
+        debounce.as_millis()
+    );
+
+    loop {
+        let now = Instant::now();
+        match audio_snapshot(&pipeline, &canonical_source) {
+            Ok(next) if next != snapshot => {
+                snapshot = next;
+                pending_build = Some(now + debounce);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "audio source scan failed; keeping last valid snapshot");
+                eprintln!("audio source scan failed: {error}");
+            }
+        }
+        if pending_build.is_some_and(|deadline| now >= deadline) {
+            match publish_audio_generation(
+                &pipeline,
+                &canonical_source,
+                &canonical_output,
+                generation,
+            ) {
+                Ok(count) => {
+                    println!("Published audio package generation {generation} ({count} files)");
+                    generation = generation.saturating_add(1);
+                    pending_build = None;
+                }
+                Err(error) => {
+                    tracing::error!(%error, generation, "audio package rebuild failed");
+                    eprintln!("audio package rebuild failed; retrying after debounce: {error}");
+                    pending_build = Some(now + debounce.max(Duration::from_secs(1)));
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn audio_snapshot(
+    pipeline: &AudioBuildPipeline,
+    source: &std::path::Path,
+) -> Result<BTreeMap<AssetUri, (u64, usize)>, z_ideal_assets::AudioBuildError> {
+    Ok(pipeline
+        .discover(source)?
+        .into_iter()
+        .map(|asset| {
+            (
+                asset.metadata().uri.clone(),
+                (asset.metadata().content_hash, asset.encoded().len()),
+            )
+        })
+        .collect())
+}
+
+fn publish_audio_generation(
+    pipeline: &AudioBuildPipeline,
+    source: &std::path::Path,
+    output: &std::path::Path,
+    generation: u64,
+) -> Result<usize, z_ideal_assets::AudioBuildError> {
+    let destination = output.join(format!("generation-{generation:08}"));
+    let manifest = pipeline.cook(source, &destination)?;
+    Ok(manifest.audio.len())
+}
+
 fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
     let Some(command) = args.next() else {
@@ -133,8 +300,11 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command, St
     };
     match command.to_str() {
         Some("--help" | "-h" | "help") => Ok(Command::Help),
-        Some("cook-scripts" | "watch-scripts") => {
-            let watching = command == "watch-scripts";
+        Some("cook-scripts" | "watch-scripts" | "cook-audio" | "watch-audio") => {
+            let watching_scripts = command == "watch-scripts";
+            let watching_audio = command == "watch-audio";
+            let watching = watching_scripts || watching_audio;
+            let cooking_audio = command == "cook-audio";
             let mut source = None;
             let mut output = None;
             let mut debounce_ms = 250_u64;
@@ -165,15 +335,26 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command, St
                         return Err("duplicate option: --debounce-ms".to_owned());
                     }
                     "--debounce-ms" => {
-                        return Err("--debounce-ms is only valid with watch-scripts".to_owned());
+                        return Err(
+                            "--debounce-ms is only valid with watch-scripts or watch-audio"
+                                .to_owned(),
+                        );
                     }
                     _ => return Err(format!("unknown option: {option_name}")),
                 }
             }
             let source = source.ok_or_else(|| "missing required --source".to_owned())?;
             let output = output.ok_or_else(|| "missing required --output".to_owned())?;
-            if watching {
+            if cooking_audio {
+                Ok(Command::CookAudio { source, output })
+            } else if watching_scripts {
                 Ok(Command::WatchScripts {
+                    source,
+                    output,
+                    debounce: Duration::from_millis(debounce_ms),
+                })
+            } else if watching_audio {
+                Ok(Command::WatchAudio {
                     source,
                     output,
                     debounce: Duration::from_millis(debounce_ms),
@@ -194,14 +375,18 @@ fn print_help() {
            z-ideal-editor-app\n\
            z-ideal-editor-app --help\n\
            z-ideal-editor-app cook-scripts --source <directory> --output <new-directory>\n\
+           z-ideal-editor-app cook-audio --source <directory> --output <new-directory>\n\
            z-ideal-editor-app watch-scripts --source <directory> --output <package-root> [--debounce-ms <milliseconds>]\n\
+           z-ideal-editor-app watch-audio --source <directory> --output <package-root> [--debounce-ms <milliseconds>]\n\
          \n\
          Commands:\n\
            (no command) Launch the graphical editor.\n\
            cook-scripts  Discover, validate and cook Lua sources into a versioned package.\n\
+           cook-audio    Discover, fingerprint and cook audio sources into a versioned package.\n\
            watch-scripts Poll, debounce and publish verified immutable packages when Lua sources change.\n\
+           watch-audio   Poll, debounce and publish immutable audio package generations when sources change.\n\
          \n\
-         cook-scripts requires a new output directory. watch-scripts creates unique generation directories under its output root."
+         cook-scripts and cook-audio require a new output directory. watch-scripts and watch-audio create unique generation directories under their output roots."
     );
 }
 
@@ -235,6 +420,30 @@ mod tests {
             parse_command(args(&["cook-scripts", "--source", "assets/scripts", "--output", "build/scripts"])),
             Ok(Command::CookScripts { source, output })
                 if source == Path::new("assets/scripts") && output == Path::new("build/scripts")
+        ));
+    }
+
+    #[test]
+    fn parses_audio_cooking_paths() {
+        assert!(matches!(
+            parse_command(args(&["cook-audio", "--source", "assets/audio", "--output", "build/audio"])),
+            Ok(Command::CookAudio { source, output })
+                if source == Path::new("assets/audio") && output == Path::new("build/audio")
+        ));
+    }
+
+    #[test]
+    fn parses_audio_watch_with_default_and_custom_debounce() {
+        assert!(matches!(
+            parse_command(args(&["watch-audio", "--source", "assets/audio", "--output", "build/audio"])),
+            Ok(Command::WatchAudio { source, output, debounce })
+                if source == Path::new("assets/audio")
+                    && output == Path::new("build/audio")
+                    && debounce == Duration::from_millis(250)
+        ));
+        assert!(matches!(
+            parse_command(args(&["watch-audio", "--source", "audio", "--output", "build", "--debounce-ms", "40"])),
+            Ok(Command::WatchAudio { debounce, .. }) if debounce == Duration::from_millis(40)
         ));
     }
 

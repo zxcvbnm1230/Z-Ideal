@@ -3,7 +3,8 @@ use ash::vk;
 use thiserror::Error;
 use z_ideal_assets::ImportedMaterial;
 use z_ideal_renderer::{
-    CommandBufferRecording, DescriptorSetLeaseRef, GraphicsPipelineConfig, VulkanError,
+    CommandBufferRecording, DescriptorSetLeaseRef, GraphicsPipelineConfig, ViewportPixels,
+    VulkanError, VulkanFramebuffer, VulkanOffscreenSceneRecorder, VulkanOffscreenTarget,
     VulkanPipelineLayout, VulkanSwapchainFramebuffer, VulkanWindowRenderer, WindowFrameRecorder,
     WindowFrameResult,
 };
@@ -11,8 +12,8 @@ use z_ideal_scene::{Entity, World};
 
 use crate::{
     GltfMaterialError, GltfMaterialTextureCache, PbrSceneRenderQueue, RenderSceneExtractionError,
-    VulkanSceneMeshes, VulkanSceneMeshesError, VulkanSceneRenderer, VulkanSceneRendererError,
-    VulkanSceneViewport, extract_render_scene,
+    RenderSceneSnapshot, VulkanSceneMeshes, VulkanSceneMeshesError, VulkanSceneRenderer,
+    VulkanSceneRendererError, VulkanSceneViewport, extract_render_scene,
 };
 
 /// Errors while extracting and submitting one ECS scene frame.
@@ -68,10 +69,10 @@ pub struct VulkanSceneFrame<'assets, 'pipeline, 'layouts, 'device, F> {
 impl<'assets, 'pipeline, 'layouts, 'device, F>
     VulkanSceneFrame<'assets, 'pipeline, 'layouts, 'device, F>
 where
-    F: for<'recording, 'pool> FnMut(
+    F: for<'recording, 'pool, 'recording_device> FnMut(
         Option<&'recording ImportedMaterial>,
-        &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        &'recording VulkanPipelineLayout<'_, 'device>,
+        &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+        &'recording VulkanPipelineLayout,
     ) -> Result<(), VulkanError>,
 {
     /// Extracts the selected camera and prepares an owned CPU PBR draw queue.
@@ -84,10 +85,30 @@ where
         viewport: VulkanSceneViewport,
         bind_material: F,
     ) -> Result<Self, VulkanSceneFrameError> {
-        // Reject invalid dynamic state before doing scene extraction or building the
-        // owned draw queue, rather than waiting until command-buffer recording.
-        viewport.validate()?;
         let snapshot = extract_render_scene(world, camera_entity)?;
+        Self::from_snapshot(
+            snapshot,
+            meshes,
+            scene_renderer,
+            scene_descriptor,
+            viewport,
+            bind_material,
+        )
+    }
+
+    /// Prepares a PBR frame from an already extracted renderer-neutral scene snapshot.
+    ///
+    /// This is useful for editor frontends that cache their own immutable scene
+    /// extraction between authoring changes and render frames.
+    pub fn from_snapshot(
+        snapshot: RenderSceneSnapshot,
+        meshes: &'assets VulkanSceneMeshes,
+        scene_renderer: &'assets VulkanSceneRenderer<'pipeline, 'layouts, 'device>,
+        scene_descriptor: DescriptorSetLeaseRef<'assets>,
+        viewport: VulkanSceneViewport,
+        bind_material: F,
+    ) -> Result<Self, VulkanSceneFrameError> {
+        viewport.validate()?;
         let queue = meshes.build_pbr_render_queue(&snapshot)?;
         Ok(Self {
             camera_entity: snapshot.camera_entity,
@@ -112,15 +133,74 @@ where
     pub fn mesh_instance_count(&self) -> usize {
         self.mesh_instance_count
     }
+
+    /// Records this prepared PBR scene into an already active compatible render pass.
+    ///
+    /// The caller owns render-pass boundaries and final submission. Mesh upload
+    /// visibility barriers are recorded before the draws. The supplied frame
+    /// descriptor and material callback remain borrowed for the recording lifetime.
+    pub fn record_draws<'recording, 'pool, 'recording_device>(
+        &'recording mut self,
+        recording: &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+    ) -> Result<usize, VulkanSceneFrameError>
+    where
+        'assets: 'recording,
+        'pipeline: 'recording,
+        'layouts: 'recording,
+        'device: 'recording_device,
+        'recording_device: 'recording,
+    {
+        Ok(self.scene_renderer.record(
+            self.meshes,
+            &self.queue,
+            recording,
+            self.scene_descriptor,
+            self.viewport,
+            |material, recording, layout| (self.bind_material)(material, recording, layout),
+        )?)
+    }
+}
+
+impl<'assets, 'pipeline, 'layouts, 'device, F> VulkanOffscreenSceneRecorder<'assets, 'device>
+    for VulkanSceneFrame<'assets, 'pipeline, 'layouts, 'device, F>
+where
+    F: for<'recording, 'pool, 'recording_device> FnMut(
+        Option<&'recording ImportedMaterial>,
+        &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+        &'recording VulkanPipelineLayout,
+    ) -> Result<(), VulkanError>,
+{
+    type Output = usize;
+    type Error = VulkanSceneFrameError;
+
+    fn record<'recording, 'pool, 'recording_device>(
+        &'recording mut self,
+        recording: &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+        framebuffer: &'recording VulkanFramebuffer<'_, '_, '_, 'recording_device>,
+        clear_values: &[vk::ClearValue],
+    ) -> Result<usize, VulkanSceneFrameError>
+    where
+        'assets: 'recording,
+        'device: 'recording_device,
+        'recording_device: 'recording,
+        'pipeline: 'recording,
+        'layouts: 'recording,
+    {
+        self.meshes.record_upload_barriers(recording)?;
+        recording.begin_render_pass(framebuffer.render_pass(), framebuffer, clear_values)?;
+        let draw_count = self.record_draws(recording)?;
+        recording.end_render_pass()?;
+        Ok(draw_count)
+    }
 }
 
 impl<'assets, 'pipeline, 'layouts, 'device, F> WindowFrameRecorder<'device>
     for VulkanSceneFrame<'assets, 'pipeline, 'layouts, 'device, F>
 where
-    F: for<'recording, 'pool> FnMut(
+    F: for<'recording, 'pool, 'recording_device> FnMut(
         Option<&'recording ImportedMaterial>,
-        &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        &'recording VulkanPipelineLayout<'_, 'device>,
+        &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+        &'recording VulkanPipelineLayout,
     ) -> Result<(), VulkanError>,
 {
     type Error = VulkanSceneFrameError;
@@ -142,14 +222,7 @@ where
             framebuffer,
             clear_values,
         )?;
-        let draw_count = self.scene_renderer.record(
-            self.meshes,
-            &self.queue,
-            recording,
-            self.scene_descriptor,
-            self.viewport,
-            |material, recording, layout| (self.bind_material)(material, recording, layout),
-        )?;
+        let draw_count = self.record_draws(recording)?;
         recording.end_render_pass()?;
         Ok(draw_count)
     }
@@ -198,6 +271,63 @@ pub fn render_vulkan_material_texture_upload_frame(
     Ok((result, output.is_some()))
 }
 
+/// Records and submits pending material texture uploads for an offscreen viewport.
+pub fn render_vulkan_material_texture_upload_offscreen_frame(
+    target: &mut VulkanOffscreenTarget,
+    cache: &GltfMaterialTextureCache,
+) -> Result<ViewportPixels, GltfMaterialError> {
+    struct UploadRecorder<'cache> {
+        cache: &'cache GltfMaterialTextureCache,
+    }
+
+    impl<'resources> VulkanOffscreenSceneRecorder<'resources, 'static> for UploadRecorder<'resources> {
+        type Output = ();
+        type Error = GltfMaterialError;
+
+        fn record<'recording, 'pool, 'recording_device>(
+            &'recording mut self,
+            recording: &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+            framebuffer: &'recording VulkanFramebuffer<'_, '_, '_, 'recording_device>,
+            clear_values: &[vk::ClearValue],
+        ) -> Result<(), Self::Error>
+        where
+            'resources: 'recording,
+            'recording_device: 'recording,
+        {
+            self.cache.record_uploads(recording)?;
+            recording.begin_render_pass(framebuffer.render_pass(), framebuffer, clear_values)?;
+            recording.end_render_pass()?;
+            Ok(())
+        }
+    }
+
+    let mut recorder = UploadRecorder { cache };
+    let (_, pixels) = target.render_with([0.035, 0.055, 0.085, 1.0], &mut recorder)?;
+    Ok(pixels)
+}
+
+/// Renders a prepared ECS/PBR scene into a CPU-presentable Vulkan offscreen target.
+///
+/// The target owns its RGBA8/depth attachments and readback buffer. The returned
+/// pixels are ready for upload to a non-Vulkan UI texture (for example eframe's
+/// OpenGL renderer); no Vulkan surface or swapchain is created for that UI window.
+/// The synchronous fence wait keeps all scene, descriptor, and mesh resources
+/// alive until their GPU use has completed.
+pub fn render_vulkan_scene_offscreen_frame<'assets, 'pipeline, 'layouts, F>(
+    target: &mut VulkanOffscreenTarget,
+    mut frame: VulkanSceneFrame<'assets, 'pipeline, 'layouts, 'static, F>,
+    clear_color: [f32; 4],
+) -> Result<(usize, ViewportPixels), VulkanSceneFrameError>
+where
+    F: for<'recording, 'pool, 'recording_device> FnMut(
+        Option<&'recording ImportedMaterial>,
+        &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+        &'recording VulkanPipelineLayout,
+    ) -> Result<(), VulkanError>,
+{
+    target.render_with(clear_color, &mut frame)
+}
+
 /// Submits a prepared ECS/PBR scene through the acquired swapchain frame.
 ///
 /// `frame` owns the selected-camera CPU draw queue and borrows persistent uploaded meshes,
@@ -212,10 +342,10 @@ pub fn render_vulkan_scene_frame<'device, 'assets, 'pipeline, 'layouts, F>(
     mut frame: VulkanSceneFrame<'assets, 'pipeline, 'layouts, 'device, F>,
 ) -> Result<(WindowFrameResult, Option<usize>), VulkanSceneFrameError>
 where
-    F: for<'recording, 'pool> FnMut(
+    F: for<'recording, 'pool, 'recording_device> FnMut(
         Option<&'recording ImportedMaterial>,
-        &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        &'recording VulkanPipelineLayout<'_, 'device>,
+        &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+        &'recording VulkanPipelineLayout,
     ) -> Result<(), VulkanError>,
 {
     window.render_frame_with([0.025, 0.03, 0.04, 1.0], &mut frame)

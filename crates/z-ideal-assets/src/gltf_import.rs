@@ -1,4 +1,5 @@
 //! glTF 2.0 / GLB import into renderer-independent, validated CPU asset data.
+use base64::Engine;
 use gltf::{buffer, image as gltf_image};
 use image::{DynamicImage, ImageDecoder as _, ImageReader, Limits};
 
@@ -1108,11 +1109,13 @@ fn decode_image_data_uri(
             message: "only base64-encoded image data URIs are supported".to_owned(),
         });
     }
-    base64::decode(encoded).map_err(|error| GltfImportError::ImageDecode {
-        path: source_path.to_path_buf(),
-        index: image_index,
-        message: format!("invalid base64 image data URI: {error}"),
-    })
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| GltfImportError::ImageDecode {
+            path: source_path.to_path_buf(),
+            index: image_index,
+            message: format!("invalid base64 image data URI: {error}"),
+        })
 }
 
 fn read_external_resource(

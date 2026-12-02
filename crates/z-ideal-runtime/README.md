@@ -41,16 +41,20 @@ missing/invalid selected camera or unresolved GPU mesh is an explicit error. The
 returned draw count is present only when a frame was actually recorded; suspended,
 skipped, and swapchain-recreation outcomes are distinguished.
 
-`render_vulkan_material_texture_upload_frame` is the packaged-runtime bootstrap
-path for `GltfMaterialTextureCache`: it records every unique cached texture upload
-and transition before beginning the swapchain render pass, then submits and presents
-that bootstrap frame. It does not draw scene geometry.
+`render_vulkan_material_texture_upload_frame` and
+`render_vulkan_material_texture_upload_offscreen_frame` are the packaged-runtime
+and editor bootstrap paths for `GltfMaterialTextureCache`: they record every unique
+cached texture upload and transition before the clear/presentation pass. They do
+not draw scene geometry.
 
 The packaged executable now follows that bootstrap frame with the real
-`render_vulkan_scene_frame` path. Its application-side `pbr.rs` currently builds
-the set-0 material descriptors and set-1 scene descriptor, creates the neutral IBL,
-shadow and AO inputs, creates the PBR shaders and four compatible pipeline variants,
-and supplies a material binder for each indexed primitive draw. The current neutral
+`render_pbr_window_frame` path; the editor uses `render_pbr_offscreen_frame`
+with the same PBR resources and draw queue. The runtime crate's `pbr_renderer` module owns
+`PbrEnvironment` and builds the set-0 material descriptors and set-1 scene
+descriptor, creates the neutral IBL, shadow and AO inputs, creates the PBR shaders
+and four compatible pipeline variants, and supplies a material binder for each
+indexed primitive draw. It exposes both swapchain and CPU-presentable offscreen
+entry points, so editor and packaged runtime share the same PBR implementation. The current neutral
 inputs disable shadow and AO contributions; a built-in neutral studio environment
 provides diffuse and specular IBL, and one directional light illuminates the scene.
 Project HDR environment selection, actual shadow-map rendering and SSAO dispatch
@@ -439,3 +443,26 @@ The test exposed a shadow-ray self-occlusion error in the GPU emissive NEE shade
 `complete_gpu_two_sample_progressive_radiance_matches_cpu_trace_path_reference` now submits the complete scene-backed terminal path plan twice for the same fixed-index pixels, using independent deterministic sample indices. The first invocation resets persistent accumulation; the second preserves it and uses an explicit compute-write to compute-read/write dependency before accumulation. Per-invocation scratch is reset and descriptors/resource maps are rebuilt between submissions, while the accumulation and resolved buffers remain alive. After both fences signal, the test verifies each pixel's accumulation count is exactly two and compares both the stored radiance sum and resolved average against the sum/average of two separately seeded CPU `trace_path` evaluations at `1e-4` absolute tolerance.
 
 This covers repeated full-plan submission and persistent GPU accumulation state for the terminal scene-backed fixture. The fixture's terminal emissive-hit and environment-miss radiance is deterministic, so it validates sample indexing, state retention, synchronization, counts, and averaging but does not yet measure stochastic image convergence or multi-bounce progressive variance.
+
+
+`RuntimeSimulation::mount_audio_package` accepts a verified
+`RuntimeAudioPackage` and an explicitly initialized `AudioEngine`. It prepares
+a separate audio system and decodes every package asset before shutting down
+and replacing the previously installed system. Verification or decode errors
+leave the old system active. This API does not select package generations or
+open a device implicitly; those decisions belong to the host.
+
+
+## Spatial audio
+
+RuntimeSimulation derives spatial emitter and listener poses from the scene's
+world transforms after script/physics updates. It uses right-handed engine
+coordinates (+Y up, -Z forward), Euclidean world-space distance, linear
+attenuation (full gain through min_distance, then linearly to silence at
+max_distance), and linear stereo balance from the listener's normalized world
+right axis. The first active AudioListener by ascending entity slot is selected
+deterministically. A spatial emitter without an active listener is not played
+and reports a frame diagnostic; non-spatial emitters are unaffected.
+
+Movement updates attenuation and pan on the existing voice without restarting
+playback. Doppler, occlusion, and multi-listener mixing are not implemented.

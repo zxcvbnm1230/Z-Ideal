@@ -343,7 +343,7 @@ impl MeshGpu {
     pub fn record_draw<'device, 'recording, 'pool>(
         &'recording self,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        layout: &'recording VulkanPipelineLayout<'_, 'device>,
+        layout: &'recording VulkanPipelineLayout,
         view_projection: Mat4,
         model: Mat4,
     ) -> Result<(), MeshDrawError> {
@@ -372,7 +372,7 @@ impl MeshGpu {
     pub fn record_draw_pbr<'device, 'recording, 'pool>(
         &'recording self,
         recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
-        layout: &'recording VulkanPipelineLayout<'_, 'device>,
+        layout: &'recording VulkanPipelineLayout,
         view_projection: Mat4,
         model: Mat4,
     ) -> Result<(), MeshDrawError> {

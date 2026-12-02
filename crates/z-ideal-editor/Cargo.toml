@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 z-ideal-assets = { path = "../z-ideal-assets" }
+z-ideal-audio = { path = "../z-ideal-audio" }
+z-ideal-math = { path = "../z-ideal-math" }
 z-ideal-runtime = { path = "../z-ideal-runtime" }
 z-ideal-scene = { path = "../z-ideal-scene" }
 z-ideal-scripting = { path = "../z-ideal-scripting" }
@@ -15,5 +17,4 @@ thiserror.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-z-ideal-math = { path = "../z-ideal-math" }
 serde.workspace = true

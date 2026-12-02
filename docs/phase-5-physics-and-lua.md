@@ -1,6 +1,16 @@
 # Phase 5 — Physics and Lua
 
-**Status:** in progress. Fixed-step timing, the Box3D world/body adapter,
+**Status:** complete.
+
+The Phase 5 physics/Lua public API exit gate is met: every public physics,
+`ScriptInstance`, `ScriptHost`, and callback-scoped Lua entry point is mapped to
+focused automated tests in `phase-5-api-coverage.md`. The packaged runtime also
+has an explicitly executed Vulkan regression for owned PBR descriptor-set reuse
+after fence completion. This completion statement is scoped to the Phase 5
+roadmap; it does not claim editor Vulkan viewport presentation, hot asset
+reimport, untrusted-script sandboxing, or cross-platform physical-GPU validation.
+
+Fixed-step timing, the Box3D world/body adapter,
 serializable scene physics components, ECS synchronization, collision filters,
 ray/shape queries, overlap queries, contact/sensor event delivery, Lua source
 import, and a Lua VM with scene bindings, lifecycle, events, prefab commands
@@ -43,16 +53,20 @@ World validation; invalid values are rejected without replacing the previous com
 Root and child siblings can be reordered with earlier/later controls. The scene
 hierarchy stores sibling order and scene serialization preserves it; deleting a
 parent promotes its children to roots without changing their relative order.
-The inspector edits Transform, Perspective Camera, RigidBody, Collider (including 64-bit hexadecimal collision category/mask filters), Lua Script Set, and glTF node-name components. Imported glTF mesh source URI, mesh index, and source node index are displayed as read-only metadata. glTF node names are trimmed, limited to 1,024 UTF-8 bytes, and reject control characters; removing a name removes its optional component. Bounded scene-snapshot undo/redo covers these edits plus entity creation/deletion, reparenting, and sibling reordering. Broader component editing and asset reimport/change tracking remain outstanding.
+The inspector edits Transform, Perspective Camera, RigidBody, Collider (including 64-bit hexadecimal collision category/mask filters), Lua Script Set, glTF mesh-instance selection, and glTF node-name components. Imported glTF mesh source URI and source node index remain read-only; mesh selection is constrained to mesh indices in the currently imported source asset, and mesh instances can be removed. glTF node names are trimmed, limited to 1,024 UTF-8 bytes, and reject control characters; removing a name removes its optional component. Bounded scene-snapshot undo/redo covers these edits plus entity creation/deletion, reparenting, and sibling reordering. Broader component editing and automatic asset reimport/scene-instance reconciliation remain outstanding. The editor now polls bounded project asset fingerprints and reports added, modified (including same-size edits), and removed source files without mutating imported scene instances.
 The runtime crate's Vulkan scene path records real glTF PBR scene draws into the
 acquired Vulkan swapchain framebuffer in integration tests, and the packaged
 runtime now uses that path for indexed scene rendering. It uploads persistent
 scene meshes and cached material textures, initializes device-owned diffuse and
 specular IBL cubes plus neutral shadow/AO targets once, and renders with four
-opaque/masked/blended sidedness pipeline variants. The current adapter still
-creates image views, descriptor sets, shader modules, pipeline layout and PBR
-pipelines in a per-frame scope; persistent owned pipeline/layout/descriptor
-resources and resize-aware reuse remain outstanding. Runtime scene asset loading
+opaque/masked/blended sidedness pipeline variants. The packaged PBR adapter now
+retains shader modules, descriptor-set layouts, pipeline layout, graphics pipelines,
+pipeline cache, descriptor pool, and scene/material uniform buffers across frames.
+Image views and descriptor resource leases remain frame-local. Owned scene/material descriptor sets are allocated for a packaged frame, retained through submission completion, and safely dropped before pool reset. A native-window resize/suspend regression covers the window renderer; the packaged PBR render callback is not yet driven through a compositor resize event. Descriptor sets are not cached across packaged-runtime frames.
+The renderer pipeline wrapper
+no longer borrows shader modules or the creation render-pass wrapper: it retains
+the pipeline layout and compatibility signature, so it can be reused with a
+distinct compatible pass after the creation objects are destroyed. Runtime scene asset loading
 is bounded to 256 unique glTF documents and 512 MiB of aggregate imported
 vertex/index/image payload, with stricter per-document external-resource and
 decoded-image budgets; this accounting excludes allocator and metadata overhead.
@@ -69,7 +83,7 @@ instance/visibility processing are not implemented. Runtime scene mesh upload no
 uses one packed staging allocation and one graphics submission per imported mesh
 to populate device-local vertex/index buffers, with fence-retained staging lifetime
 and explicit transfer-to-vertex-input synchronization.
-Asset reimport/change tracking also remain outstanding.
+Automatic asset reimport and scene-instance reconciliation remain outstanding; source change detection is now implemented in the asset crate and polled by the editor. See [phase-5-asset-change-polling.md](phase-5-asset-change-polling.md) for polling behavior, limits, and validation.
 The editor now runs debounced script package discovery and cooking on a dedicated
 worker while package verification/migration remains on the simulation owner
 thread. If `assets/scripts` is absent when Play starts, the GUI polls for its
@@ -293,11 +307,18 @@ Weld joints are implemented with world-unique generation-safe handles and automa
   selects the first perspective camera, and uploads persistent VulkanSceneMeshes.
   It also owns an asset-scoped GltfMaterialTextureCache and uploads unique semantic
   textures outside the render pass. Device-owned diffuse/specular IBL cubes and
-  neutral shadow/AO images and samplers are initialized once. The current frame
-  adapter still creates image views, descriptor sets, shader modules, pipeline
-  layout and four PBR pipelines per frame to respect the renderer's borrowed-resource
-  lifetimes; reusable owned pipeline/layout/descriptor resources and resize-aware
-  target reuse remain outstanding.
+  neutral shadow/AO images and samplers are initialized once. The packaged
+  `PbrEnvironment` retains shader modules, the pipeline cache, descriptor-set
+  layouts and pool, pipeline layout, four compatible PBR pipeline variants, and
+  scene/material uniform buffers. Owned scene/material descriptor sets are
+  allocated for each frame and released only after its synchronous submission
+  fence completes; descriptor-resource leases retain referenced buffers, views,
+  and samplers through that fence. The next frame may reset and reuse the pool.
+  Descriptor sets are not cached across packaged-runtime frames. Extent-only
+  swapchain resizes preserve compatible pipeline objects, while incompatible
+  render-pass signatures trigger pipeline replacement. The window renderer's
+  native resize/suspend/restore path is tested; driving the packaged PBR render
+  callback through a compositor resize remains a separate integration test.
   PBR queue preparation groups opaque/masked draws by pipeline sidedness and
   imported material identity, keeps per-primitive descriptor binding available for
   per-instance descriptor overrides, and sorts blended draws back-to-front by camera-space object
@@ -387,59 +408,44 @@ desktop support covers Windows, Linux and macOS; its safe API uses opaque
 owner-scoped IDs and fallible operations. The competing box3d-rust crate is a
 pure-Rust port with a direct C-mirror API. The selected integration prioritizes
 the safe, ergonomic wrapper boundary. Exact dependency versions are pinned.
-Native build and runtime behavior must continue to be verified by CI on all
-supported desktop targets.
+A cross-platform workspace validation workflow is configured for Ubuntu 24.04,
+Windows, and macOS; hosted-runner results are established when CI executes. The
+dedicated Vulkan workflow continues to exercise the Linux software Vulkan path.
 
-## Remaining work
+## Follow-on work outside the Phase 5 exit gate
 
-- Add joints, mesh/compound colliders and height fields only when their public
-  scene/physics contracts are specified.
-- Complete packaged-runtime rendering architecture: the packaged runtime now
-  calls render_vulkan_scene_frame and submits indexed glTF PBR draws into the
-  acquired swapchain framebuffer. Scene-referenced glTF import/cache population,
-  project-root/symlink validation, camera selection, persistent GPU mesh upload,
-  asset-scoped semantic material texture caching, neutral studio diffuse/specular
-  IBL, and persistent neutral shadow/AO images and samplers are integrated. The
-  four PBR variants cover opaque/masked and blended sidedness; material/scene
-  descriptor sets, image views, shader modules, pipeline layout and pipelines are
-  still created in a per-frame scope. Persistent owned descriptor/pipeline resources,
-  swapchain-compatibility-aware pipeline reuse, and resize-aware target reuse remain
-  outstanding. The editor's Vulkan-to-egui viewport presentation also remains
-  outstanding.
-  EditorPlaySession
-  supplies the simulation/package/diagnostics orchestration
-  API and can create an isolated runtime scene snapshot from the authoring World.
-  The graphical shell now provides Play/Stop controls, diagnostics presentation,
-  hierarchy parent/child display, reparenting, root/child sibling reordering,
-  Transform editing, validated RigidBody/Collider component editing, and ordered
-  Lua Script Set reference editing (add, reorder, enable/disable, remove). References
-  use the package-relative URI namespace discovered under `assets/scripts/` and are
-  validated by the runtime component contract. Scene save and save-as are
-  available. Bounded snapshot undo/redo covers the currently
-  supported inspector and hierarchy operations, including Lua Script Set edits;
-  broader component editing and Vulkan viewport rendering remain outstanding.
-  The GUI now cooks changed Lua packages on a
-  background worker and marshals generation paths to the play-mode owner thread
-  for verification and state-preserving mount.
-- Add hard deadlines for native host calls and process isolation before
-  supporting untrusted scripts. The scripting README now defines the current
-  trust policy: only developer-controlled trusted project scripts may execute
-  in-process; cooked-package integrity is not publisher authentication. The
-  4,096-operation per-callback host API quota and component snapshot
-  entity/serialized-byte limits are implemented, but they do not provide a
-  complete bound on Rust heap usage for every host operation.
-- The package-generation replacement path now verifies/loads every currently
-  attached ScriptSet asset before shutdown, then prepares every migrated VM
-  before swapping the group. Failed migration keeps the previous package and
-  all old attachments (shutdown) available for retry; successful replacement
-  preserves attachment IDs and reports replacement-start diagnostics. ScriptSet
-  synchronization verifies and loads every newly requested package asset,
-  then uses ScriptHost::attach_many to validate and attach the complete new set
-  before retiring stale attachments. A shutdown failure retains the old set
-  while the already-recorded new set remains attached; retries do not duplicate
-  new attachments. Missing/corrupt assets and invalid batch entries leave the
-  previous set untouched. The method is convergent rather than a strict atomic
-  transaction across arbitrary user shutdown callbacks.
+The Phase 5 physics/Lua API coverage gate is complete. The following items are
+explicitly deferred rather than silently treated as delivered:
+
+- Additional physics joints, mesh/compound colliders, and height fields require
+  separately specified scene and physics contracts. Weld joints and primitive
+  sphere/box colliders are implemented.
+- Untrusted Lua execution still requires hard deadlines for native host calls,
+  complete Rust-side allocation accounting, and process isolation. The current
+  policy permits only trusted developer-controlled project scripts in-process;
+  package hashes provide integrity checking, not publisher authentication.
+- The editor does not yet present Vulkan scene pixels in its egui viewport. The
+  packaged runtime does render indexed glTF PBR scenes to its acquired swapchain
+  framebuffer. Editor viewport presentation is a separate integration task.
+- Asset change polling reports added, modified, and removed sources but does not
+  automatically replace imported assets or reconcile live scene instances.
+- The packaged runtime currently uses a built-in neutral studio environment,
+  neutral shadow/AO targets, one directional light, and the existing bounded
+  local-light path. Project-selected environment loading, actual shadow-map
+  rendering, and automatic SSAO composition in the packaged app remain follow-on
+  integration work. The renderer window path waits for submission completion;
+  multiple frames in flight and GPU-driven visibility/instance processing are
+  not part of this phase.
+- The window renderer's native resize, suspend, and restore paths have Vulkan
+  integration coverage. A separate packaged-PBR callback regression that drives
+  a compositor resize and checks pipeline compatibility replacement remains
+  desirable, but is not required for the physics/Lua API exit gate.
+
+Package-generation replacement and ScriptSet synchronization are implemented
+with verification and migration preparation before replacement. Their behavior
+is convergent across arbitrary user shutdown callbacks, not a strict atomic
+transaction: a failed shutdown preserves the old attachment for retry while the
+new set remains recorded without duplicate attachment on subsequent attempts.
 
 ## Vulkan secondary-bounce sampling extension
 
@@ -1876,3 +1882,330 @@ progressive multi-sample accumulation remain outstanding.
 
 - Added the ignored `vulkan_path_trace_execution` integration suite to the existing Mesa lavapipe / Khronos validation workflow. CI now exercises the complete planned path-tracing stage sequence, queue resources, scene-backed GPU readback, and the CPU-reference parity regressions rather than relying only on the separate first-bounce ray-query suite.
 - The suite remains explicitly hardware/ICD-gated and is invoked with `--ignored --nocapture`, matching the workflow's other Vulkan integration tests. The local Vulkan run is used to verify the same command before relying on CI.
+
+
+## Cross-platform native validation (2026-11-30)
+
+- Added `.github/workflows/native-platform-validation.yml` with Ubuntu 24.04, Windows 2025, and macOS 15 runners. Each runner checks formatting, runs workspace Clippy with all targets/features and warnings denied, and executes the all-feature workspace tests.
+- Linux installs the window-system development headers required by the native editor/runtime dependencies before building. Vulkan hardware/validation coverage remains in the separate lavapipe workflow.
+- This makes the documented Box3D desktop support matrix an automated build-and-test gate; actual hosted-runner results will be known when the workflow executes in CI.
+
+
+## glTF mesh-instance inspector editing (2026-11-30)
+
+- Extended the editor's glTF Node inspector to select among the mesh indices in the currently imported source asset and to remove a `GltfMeshInstance` component. The source URI and source-node index remain read-only, avoiding an unsupported reassignment that could point at unrelated node metadata.
+- Mesh-index changes are validated against the imported asset before the scene snapshot is committed; invalid or unavailable source assets leave the previous component unchanged. Both edits participate in the existing bounded scene undo/redo history.
+- Added an editor regression covering missing source assets, out-of-range mesh indices, unchanged scene state after invalid edits, component removal, and undo/redo restoration.
+- Validation: the targeted editor-app regression passed. Full workspace formatting, Clippy, and test validation is run for this follow-up.
+
+## Bounded source asset change tracking (2026-11-30)
+
+- Added `AssetChangeTracker` to `z-ideal-assets`. It fingerprints caller-supplied project-relative source URIs by content, so same-size changes are detected without relying on filesystem timestamp resolution.
+- The scan rejects duplicate URIs, symlinks in any path component, non-regular files, paths outside the canonical project root, oversized files, and aggregate read-budget overruns. A scan is transactional: read/validation failure preserves the previous snapshot instead of emitting false removals.
+- Added deterministic added/modified/removed events and regression tests for same-size edits, deletion, no-op scans, failed-scan rollback, duplicate paths, per-file and aggregate limits, and symlink rejection.
+- Validation: `cargo fmt --all -- --check`, `cargo test -p z-ideal-assets --all-features` (37 unit tests and 21 importer integration tests), and `cargo clippy -p z-ideal-assets --all-targets --all-features -- -D warnings` passed.
+- This is the change-detection primitive only. Editor polling, importer replacement, scene-instance reconciliation, and dependency-driven reimport remain outstanding; no automatic reimport is claimed.
+
+## Physical-GPU Vulkan validation and inactive queue sentinel parity (2026-11-30)
+
+- Ran the ignored Vulkan runtime integration suites with `VK_LAYER_KHRONOS_validation` enabled on both locally installed physical devices: Intel HD Graphics 620 (Mesa 26.3.1) and NVIDIA GeForce 940MX (driver 580.196.07).
+- On each device, all 29 ignored runtime Vulkan integration tests passed: emissive hit MIS, emissive sampling, 17 complete multi-bounce/progressive path-tracing tests, five ray-query/queue tests, four scene/PBR/shadow tests, and SSAO.
+- On each device, both renderer offscreen integration tests also passed: HDR environment upload and deterministic triangle draw/copy/readback. The renderer offscreen test exercised the Intel shared graphics/transfer queue and NVIDIA distinct graphics/transfer queue ownership path.
+- The broader run exposed stale assertions in the ray-query/roulette integration test: terminated fixed-index slots are intentionally represented by a finite +Z sentinel ray with zero throughput, not an all-zero ray. The fixture now supplies that sentinel for an already-inactive input, and assertions verify the sentinel ABI while retaining radiance and zero throughput. This preserves the shader's documented invariant and fixes the test rather than weakening validation.
+- Validation: `cargo fmt --all -- --check`, full workspace Clippy with all targets/features and warnings denied, and `cargo test --workspace --all-features` passed. The workspace test command leaves hardware-only Vulkan tests ignored by default; the commands above explicitly ran the hardware suites on both GPUs.
+- Platform scope: these physical-GPU runs are on Linux only. Windows/macOS GPU execution and additional vendor/architecture coverage still require dedicated hardware runners; the existing cross-platform CI workflow does not substitute for those runs.
+
+
+## Editor asset-change polling milestone (2026-11-30)
+
+The editor now establishes an initial bounded asset fingerprint snapshot when
+it starts and polls supported files under assets/ every two seconds. Added,
+modified, and removed source URIs are surfaced in the Assets panel. Since the
+fingerprint is content-based, same-size edits are detected. Failed scans retain
+the prior committed snapshot. The existing bounded browser scan and the asset
+tracker both reject symlinks and out-of-project paths.
+
+This is detection and notification, not hot reload. Imported glTF scene entities
+continue referencing their existing source URI and mesh/material indices. The
+editor does not replace cached imports or mutate scene instances automatically;
+that requires a transactional reconciliation design. Polling currently hashes
+sources synchronously on the UI thread, with default 64 MiB per-file and 512 MiB
+aggregate read limits, so a background worker or filesystem notification
+backend is still needed for large projects. FNV-1a is a change fingerprint, not
+a cryptographic integrity primitive.
+
+Validation on 2026-11-30: editor app tests passed (27/27),
+`cargo fmt --all -- --check` passed, workspace Clippy with all targets/features
+and warnings denied passed, `cargo test --workspace --all-features` passed, and
+`git diff --check` passed. Hardware-only Vulkan tests remain ignored by the
+ordinary workspace test command and must be run explicitly on GPU runners.
+
+
+## Graphics-pipeline lifetime decoupling milestone (2026-11-30)
+
+VulkanGraphicsPipeline no longer borrows the shader modules or render-pass
+wrapper used to create it. Pipeline creation still validates both shader
+interfaces and the render-pass subpass, then stores the render-pass compatibility
+signature alongside the pipeline and retains the pipeline layout. Command
+recording validates the active render pass against that signature. The temporary
+shader modules and creation render pass can therefore be destroyed immediately
+after pipeline creation, and the pipeline can be recorded in a distinct but
+compatible render pass. This removes unnecessary lifetime coupling and provides
+the resource-lifetime contract needed for resize-compatible pipeline reuse.
+
+The pipeline layout and all descriptor-set layouts referenced by it must still
+outlive the pipeline. The runtime PBR adapter still constructs shader modules,
+layouts, descriptors, and pipelines in its per-frame path; no application-owned
+persistent PBR pipeline/layout/descriptor cache is claimed by this change.
+
+Validation: `cargo fmt --all -- --check`, workspace Clippy with all targets/features
+and warnings denied, `cargo test --workspace --all-features`, and `git diff --check`
+all passed. Renderer/runtime Vulkan integration targets compile. The offscreen triangle integration test
+was run with Khronos validation enabled on Intel HD Graphics 620 (graphics and
+transfer queue family 0) and NVIDIA GeForce 940MX (graphics family 0, transfer
+family 1). On both devices it successfully created the pipeline against a
+temporary compatible pass, destroyed that pass and both shader modules, then
+recorded and read back the expected image using the framebuffer's separate pass.
+
+
+
+## Persistent PBR pipeline-cache milestone (2026-11-30)
+
+The packaged runtime now owns device-scoped vertex/fragment `VulkanShaderModule`s
+and one `VulkanPipelineCache` inside `PbrEnvironment`. Shader modules are created
+once per runtime device rather than recreated on every frame. All four
+opaque/blended and single-/double-sided PBR variants are created through
+`VulkanSceneRenderer::new_with_cache`, so subsequent frame pipeline creation calls
+reuse the same Vulkan driver cache. The runtime loads the cache from the platform cache directory (or the
+Z_IDEAL_PBR_PIPELINE_CACHE override) and saves it atomically when the environment
+is dropped. Missing, unreadable, or driver-rejected cache data falls back to a new
+empty cache. Vulkan validates the implementation-defined cache header against the
+active implementation; cache access is externally synchronized by the current
+single-threaded runtime event loop. After the first successful four-variant pipeline
+creation, the runtime checkpoints the cache immediately as well as on environment
+destruction, so a normal process crash after first use does not discard all first-run
+compilation work.
+
+This is a pipeline-compilation cache, not yet a persistent object cache. The runtime
+now also retains the material and scene descriptor-set layouts and a reusable
+descriptor pool across frames. The pool is reset only after the previous synchronous
+frame submission completes, and its capacity grows when a scene introduces more
+materials. Descriptor sets are reallocated and rewritten from that pool each frame.
+The runtime still creates and destroys the four `VkPipeline` objects, pipeline layout,
+and per-frame uniform buffers on every PBR frame. The application-level persistent
+PBR pipeline/layout/descriptor-set cache and resize-aware target recreation remain
+unfinished. Do not interpret this milestone as completion of the persistent-PBR
+phase requirement.
+
+The Vulkan offscreen integration test now creates a graphics pipeline using the
+cache and verifies that the implementation returns non-empty cache data. It remains
+an ignored hardware test requiring a Vulkan ICD and Khronos validation layer.
+
+
+## Focused Phase 5 validation rerun (2026-11-30)
+
+The current working tree was revalidated on the connected Linux/NVIDIA GeForce 940MX with the Khronos validation layer available:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` — passed.
+- `cargo test --workspace --all-features` — passed. Hardware-gated Vulkan tests remain ignored by this default command.
+- Explicit Vulkan runs passed: renderer offscreen draw/readback (1), HDR environment upload (1), runtime PBR/scene/shadow rendering (4), complete path-tracing execution and CPU-reference parity (17), persistent path-queue/descriptor and roulette lease checks (3), and Wayland swapchain presentation (1): 27 tests passed, 0 failed.
+
+This rerun confirms the current Linux NVIDIA path for the listed cases; it is not a fresh Windows/macOS run or a multi-vendor rerun. The renderer still has no resize-event integration regression that changes the native window extent, and the packaged PBR adapter still recreates its four `VkPipeline` objects and `VkPipelineLayout` per frame. Pipeline-cache reuse must not be counted as persistent pipeline-object reuse. Persistent pipeline/layout ownership, frame-reusable uniform/descriptor resources, and resize-aware PBR target recreation remain open.
+
+## Persistent packaged-runtime PBR pipelines (2026-11-30)
+
+Replaced the packaged PBR frame-local pipeline/layout construction with persistent
+ownership. `VulkanPipelineLayout` is now device-owned and retains copied descriptor
+layout handles and binding signatures rather than borrowing source layout wrappers.
+Graphics pipelines can either borrow a layout for scoped use or retain an `Arc` to
+an owned layout. `VulkanSceneRenderer::new_owned_with_cache` creates the four glTF
+material variants while retaining the shared layout.
+
+`PbrEnvironment` now creates and stores the pipeline layout once, then lazily creates
+and retains the four actual graphics pipelines on the first compatible swapchain
+render pass. Each frame checks the render-pass compatibility signature: an extent-only
+resize reuses the existing `VkPipeline` objects, while a changed attachment format or
+subpass compatibility causes a replacement set to be built using the persistent
+`VkPipelineCache`. The cache is checkpointed after a successful compatibility-variant
+creation. The integration regression now exercises the owned-layout path, renders
+through a distinct compatible render pass, and verifies an attachment-format change
+is detected as incompatible.
+
+This closes persistent PBR pipeline/layout ownership. Descriptor sets and uniform
+buffers are still recreated per frame (the pool itself is persistent and reset only
+after synchronous submission completion). A live-window resize regression that drives
+actual extent changes through PBR presentation remains open; Windows/macOS and other
+GPU vendors also remain unvalidated.
+
+Validation on the connected CachyOS/NVIDIA GeForce 940MX with Khronos validation:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` — passed.
+- `cargo test --workspace --all-features` — passed; hardware-gated Vulkan tests remain ignored by default.
+- Explicit Vulkan integration runs — 29 passed, 0 failed: offscreen rendering (1), HDR environment upload (1), PBR/scene/shadow rendering (4), path-tracing execution/parity (17), ray-query/path-queue checks (5), and Wayland swapchain presentation (1).
+- `git diff --check` — passed.
+
+
+## Persistent PBR uniform-buffer reuse (2026-11-30)
+
+The packaged PBR environment now owns a 432-byte scene uniform buffer from
+initialization onward and lazily retains 112-byte material uniform buffers keyed
+by (AssetUri, material_index). Each frame updates these existing host-visible
+buffers rather than allocating replacements. Material buffers whose keys are no
+longer present in the current material set are pruned; this happens while the
+uniform-buffer cache is locked and after the prior synchronous frame submission
+has completed. The cache lock remains held through submission completion, so a
+second render call cannot overwrite uniform data still referenced by in-flight
+GPU work. VulkanBuffer::new_owned is now public so application-owned caches can
+retain a buffer together with shared logical-device ownership.
+
+Descriptor sets and descriptor resource leases are still frame-local. The
+current safe descriptor-set wrapper borrows its descriptor pool and layout, so
+retaining set wrappers inside the same owner as their pool would require a
+separate owned-set API rather than extending lifetimes or resetting sets while
+they may be in use. Persistent descriptor-set allocation/reuse remains the next
+renderer-resource milestone. A live-window resize regression and platform/vendor
+coverage also remain open.
+
+Validation on the connected CachyOS/NVIDIA GeForce 940MX with Khronos
+validation enabled:
+
+- cargo fmt --all -- --check — passed.
+- cargo clippy --workspace --all-targets --all-features -- -D warnings — passed.
+- cargo test --workspace --all-features — passed; hardware-gated Vulkan tests remain ignored by default.
+- cargo test -p z-ideal-runtime --all-features --test vulkan_scene -- --ignored --nocapture — 4 passed, 0 failed.
+- cargo test -p z-ideal-renderer --all-features --test vulkan_offscreen -- --ignored --nocapture — 1 passed, 0 failed.
+- git diff --check — passed.
+
+These GPU tests validate the shared PBR descriptor/shader/pipeline path and the
+renderer offscreen path, but they do not yet exercise multiple packaged-runtime
+frames while asserting uniform-buffer handle reuse. That application-level
+multi-frame regression remains to be added with the persistent descriptor-set
+work.
+
+## PBR descriptor-set reuse after completed submissions (2026-11-30)
+
+Extended the Vulkan PBR integration regression to retain one scene descriptor set
+and one scene uniform buffer across two frame updates. The first frame keeps the
+descriptor resource lease alive through command submission and waits for its
+fence. Only after completion does the test drop the old lease, rewrite the same
+descriptor set with updated camera data, and verify that both the Vulkan
+descriptor-set handle and uniform-buffer handle are unchanged. The Khronos
+validation layer reports no errors for this reuse sequence.
+
+This validates the renderer's safe update-after-completion contract and provides
+a regression for the intended persistent-set lifecycle. It does not yet move
+descriptor-set ownership into the packaged runtime's PbrEnvironment; that
+application-level cache still requires an owned descriptor-set/pool/layout
+lifetime design. The packaged runtime continues to allocate its descriptor sets
+from the persistent pool each frame and reset the pool only after synchronous
+submission completion.
+
+
+## Persistent window renderer suspend/restore regression (2026-11-30)
+
+Extended the ignored Wayland/Vulkan presentation integration test to exercise the
+persistent window renderer across three presented frames, a zero-sized extent,
+and restoration to the original drawable extent. The test verifies that zero
+extent suspends rendering without attempting presentation, restoring a nonzero
+extent recreates swapchain/depth resources, and a subsequent frame presents
+successfully. This covers the renderer's minimize/restore resource path; it does
+not simulate a compositor-driven change to a different nonzero native window size
+or exercise the packaged PBR application's pipeline rebuild callback.
+
+
+## Persistent window renderer native resize regression (2026-11-30)
+
+Extended the ignored Wayland/Vulkan presentation integration test to request a
+96x64 native window size after the renderer has already presented three frames
+at 64x64. The test waits for the compositor's `Resized` event, verifies the
+actual window dimensions, passes that event extent to `VulkanWindowRenderer::resize`,
+and confirms a frame presents after swapchain/depth recreation. It then repeats
+the zero-sized suspend and nonzero restore path at the resized extent. A five-second
+timeout makes a missing compositor resize event fail explicitly rather than hang.
+
+The first run exposed a test-harness lifetime error: the winit window was being
+dropped before the Vulkan renderer that owns a surface created from its native
+handles. The test now explicitly drops the renderer before the window on completion,
+and declares them in the same safe destruction order for timeout/error cleanup.
+This is a test ownership correction, not a change to the renderer's native-window
+ownership contract.
+
+Validation on CachyOS / NVIDIA GeForce 940MX with Khronos validation enabled:
+`cargo test -p z-ideal-renderer --all-features --test vulkan_swapchain -- --ignored --nocapture`
+passed (1 test). This exercises a real compositor-driven nonzero resize, swapchain
+recreation, post-resize presentation, suspend, and restoration. It does not yet
+exercise the packaged PBR runtime's resize callback or pipeline compatibility rebuild.
+
+
+## PBR pipeline compatibility rebuild regression (2026-11-30)
+
+Extended `gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean`
+to create a second four-variant `VulkanSceneRenderer` against a render pass whose
+color attachment format differs from the original. The test verifies that the
+original renderer rejects the changed compatibility signature, the replacement
+renderer accepts it, and the replacement still rejects the original format. This
+exercises actual Vulkan graphics-pipeline creation for the incompatible target
+using the same retained pipeline layout, shader modules, and device pipeline cache.
+
+The same GPU test now also advances the descriptor-update portion through a second
+frame: after the first submission fence signals, it drops the material lease, rewrites
+the same material descriptor set and uniform buffer, and verifies both Vulkan handles
+remain unchanged. It performs the corresponding scene-set/scene-buffer rewrite and
+handle checks. This covers safe material as well as scene uniform-buffer reuse at the
+renderer/runtime helper boundary; it does not imply that the packaged `PbrEnvironment`
+retains descriptor sets across frames.
+
+This validates the renderer-level rebuild operation used by the packaged PBR
+resize path. It does not invoke the private `apps/runtime` `PbrEnvironment::render`
+callback end-to-end or recreate a native swapchain with a different attachment
+format; those remain distinct integration coverage gaps.
+
+
+## Packaged PBR owned descriptor sets and post-fence reuse (2026-11-30)
+
+Added `VulkanDescriptorPool::allocate_set_owned` and `VulkanDescriptorSetOwned`.
+The owned set retains shared ownership of its `Arc`-owned pool and descriptor-set
+layout, so it can be stored with longer-lived resource owners without extending
+borrowed lifetimes or leaking Vulkan handles. The wrapper drops its internal borrowed
+set view before releasing the pool/layout owners and exposes descriptor writes without
+mutable access to that internal wrapper. The existing borrowed `allocate_set` API
+remains unchanged. Descriptor resource leases continue to hold all referenced buffers,
+image views, and samplers and remain attached to command submissions until their fences
+complete.
+
+The packaged `PbrEnvironment` retains its material/scene layouts and descriptor pool,
+but allocates fresh owned material and scene descriptor sets for each frame. The frame
+keeps descriptor-resource leases alive through the synchronous submission fence and
+drops its set wrappers after completion. The next frame can then reset and reuse the
+pool; when concurrent material capacity grows, the environment replaces the pool.
+
+The GPU integration regression constructs the packaged `PbrEnvironment`, writes and
+binds its owned scene descriptor set in a real compute submission, waits for the fence,
+rewrites and submits the same set again, and verifies that its handle remains stable.
+It also checks owned material-set identity during that reuse sequence and verifies pool
+growth after the frame-owned sets have been dropped. This validates safe reuse after
+fence completion and pool/layout ownership. It does not claim descriptor sets are
+cached across packaged-runtime frames; the runtime allocates fresh sets per frame.
+
+
+## Phase 5 completion validation (2026-11-30)
+
+The final local workspace gate passed on CachyOS Linux x86_64 with the NVIDIA
+GeForce 940MX and Khronos Vulkan validation available:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` — passed.
+- `cargo test --workspace --all-features` — passed; hardware-gated Vulkan tests
+  remain ignored by default.
+- `cargo test -p z-ideal-physics --all-features` — 59 passed.
+- `cargo test -p z-ideal-scripting --all-features` — 87 passed.
+- `Z_IDEAL_VULKAN_VALIDATION=1 cargo test -p z-ideal-runtime-app --all-features packaged_pbr_environment_reuses_owned_sets_after_submission_fence -- --ignored --nocapture` — 1 passed. This constructs the packaged `PbrEnvironment`, allocates its owned scene/material sets, writes and binds the scene set for a real submission, waits for the fence, rewrites and resubmits the same set, verifies stable set handles, then verifies pool reset/reuse and capacity growth.
+- `git diff --check` — passed.
+
+The packaged-runtime test establishes safe owned descriptor-set reuse after
+submission completion. The runtime still allocates fresh sets for each packaged
+frame; cross-frame descriptor-set caching is not claimed. Windows/macOS builds
+and physical-GPU behavior on other vendors require their configured CI/hardware
+runners and were not executed locally in this validation run.

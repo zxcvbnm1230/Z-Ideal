@@ -5,12 +5,13 @@ use z_ideal_assets::{ImportedPrimitive, PrimitiveTopology};
 use z_ideal_math::Mat4;
 use z_ideal_renderer::{
     BufferBarrier, BufferConfig, BufferMemoryLocation, BufferOwnershipTransfer, CommandPoolConfig,
-    FenceWaitResult, GraphicsPipelineConfig, ImageConfig, ImageViewConfig, MeshGpu,
-    RenderPassAttachmentConfig, RenderPassAttachmentReference, RenderPassConfig,
-    RenderPassDependency, RenderPassSubpassConfig, ShaderCompileConfig, ShaderStage, VulkanBuffer,
-    VulkanCommandPool, VulkanConfig, VulkanDevice, VulkanFramebuffer, VulkanGraphicsPipeline,
-    VulkanImage, VulkanInstance, VulkanPipelineLayout, VulkanQueue, VulkanRenderPass,
-    VulkanSemaphore, VulkanShaderModule, compile_glsl,
+    DescriptorPoolConfig, DescriptorPoolSize, DescriptorSetLayoutConfig, FenceWaitResult,
+    GraphicsPipelineConfig, ImageConfig, ImageViewConfig, MeshGpu, RenderPassAttachmentConfig,
+    RenderPassAttachmentReference, RenderPassConfig, RenderPassDependency, RenderPassSubpassConfig,
+    ShaderCompileConfig, ShaderStage, VulkanBuffer, VulkanCommandPool, VulkanConfig,
+    VulkanDescriptorPool, VulkanDescriptorSetLayout, VulkanDevice, VulkanFramebuffer,
+    VulkanGraphicsPipeline, VulkanImage, VulkanInstance, VulkanPipelineCache, VulkanPipelineLayout,
+    VulkanQueue, VulkanRenderPass, VulkanSemaphore, VulkanShaderModule, compile_glsl,
 };
 
 /// Runs against the selected Vulkan ICD and Khronos validation layer.
@@ -29,6 +30,35 @@ fn offscreen_triangle_draw_copy_readback_is_deterministic_and_validation_clean()
         .expect("create Vulkan instance with validation enabled"),
     );
     let device = VulkanDevice::new(Arc::clone(&instance)).expect("create Vulkan graphics device");
+    let owned_device =
+        VulkanDevice::new(Arc::clone(&instance)).expect("create owned descriptor test device");
+    let owned_layout = Arc::new(
+        VulkanDescriptorSetLayout::new_owned(&owned_device, DescriptorSetLayoutConfig::default())
+            .expect("create descriptor layout with shared device ownership"),
+    );
+    let owned_pool = Arc::new(
+        VulkanDescriptorPool::new_owned(
+            &owned_device,
+            DescriptorPoolConfig {
+                max_sets: 1,
+                pool_sizes: vec![DescriptorPoolSize {
+                    descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: 1,
+                }],
+            },
+        )
+        .expect("create descriptor pool with shared device ownership"),
+    );
+    let owned_set = owned_pool
+        .allocate_set_owned(&owned_layout)
+        .expect("allocate descriptor set retaining pool and layout ownership");
+    let owned_set_handle = owned_set.handle();
+    assert_ne!(owned_set_handle, vk::DescriptorSet::null());
+    drop(owned_layout);
+    drop(owned_pool);
+    drop(owned_device);
+    assert_eq!(owned_set.handle(), owned_set_handle);
+    drop(owned_set);
     let image_config = ImageConfig {
         image_type: vk::ImageType::TYPE_2D,
         extent: vk::Extent3D {
@@ -142,7 +172,7 @@ fn offscreen_triangle_draw_copy_readback_is_deterministic_and_validation_clean()
     let near_mesh = MeshGpu::upload(&device, &near_primitive).expect("upload near triangle mesh");
     let far_mesh = MeshGpu::upload(&device, &far_primitive).expect("upload far triangle mesh");
 
-    let vertex_shader = VulkanShaderModule::new(
+    let vertex_shader = VulkanShaderModule::new_owned(
         &device,
         compile_glsl(
             "#version 450\nlayout(location=0) in vec3 position;\nlayout(location=1) in vec2 tex_coord;\nlayout(location=0) out vec2 uv;\nlayout(push_constant) uniform Draw { mat4 mvp; } draw_data;\nvoid main() { gl_Position = draw_data.mvp * vec4(position, 1.0); uv = tex_coord; }",
@@ -151,7 +181,7 @@ fn offscreen_triangle_draw_copy_readback_is_deterministic_and_validation_clean()
         .expect("compile triangle vertex shader"),
     )
     .expect("create triangle vertex shader module");
-    let fragment_shader = VulkanShaderModule::new(
+    let fragment_shader = VulkanShaderModule::new_owned(
         &device,
         compile_glsl(
             "#version 450\nlayout(location=0) in vec2 uv;\nlayout(location=0) out vec4 output_color;\nvoid main() { output_color = vec4(uv, 0.5, 1.0); }",
@@ -166,11 +196,18 @@ fn offscreen_triangle_draw_copy_readback_is_deterministic_and_validation_clean()
         .size(64)];
     let pipeline_layout = VulkanPipelineLayout::new(&device, &[], &push_constant)
         .expect("create camera-matrix graphics pipeline layout");
-    let graphics_pipeline = VulkanGraphicsPipeline::new(
+    // Build the pipeline against a distinct but compatible render pass. The
+    // pipeline must remain usable with the framebuffer pass after this temporary
+    // creation pass and both shader modules have been destroyed.
+    let pipeline_creation_pass = VulkanRenderPass::new(&device, render_pass.config().clone())
+        .expect("create compatible pipeline-creation render pass");
+    let pipeline_cache = VulkanPipelineCache::new(&device).expect("create reusable pipeline cache");
+    let graphics_pipeline = VulkanGraphicsPipeline::new_with_cache(
         &pipeline_layout,
         &vertex_shader,
         &fragment_shader,
-        &render_pass,
+        &pipeline_creation_pass,
+        &pipeline_cache,
         &GraphicsPipelineConfig {
             vertex_bindings: vec![MeshGpu::vertex_binding()],
             vertex_attributes: MeshGpu::vertex_attributes().to_vec(),
@@ -181,6 +218,31 @@ fn offscreen_triangle_draw_copy_readback_is_deterministic_and_validation_clean()
         },
     )
     .expect("create triangle graphics pipeline");
+    assert!(
+        !pipeline_cache
+            .data()
+            .expect("read pipeline cache data")
+            .is_empty(),
+        "pipeline creation should populate the reusable cache"
+    );
+    let cache_file =
+        std::env::temp_dir().join(format!("z-ideal-pipeline-cache-{}.bin", std::process::id()));
+    pipeline_cache
+        .save(&cache_file)
+        .expect("persist pipeline cache atomically");
+    let restored_cache = VulkanPipelineCache::load_or_new(&device, &cache_file)
+        .expect("restore cache data accepted by the active Vulkan driver");
+    assert!(
+        !restored_cache
+            .data()
+            .expect("read restored pipeline cache data")
+            .is_empty(),
+        "restored cache should retain implementation cache data"
+    );
+    std::fs::remove_file(&cache_file).expect("remove temporary pipeline cache");
+    drop(vertex_shader);
+    drop(fragment_shader);
+    drop(pipeline_creation_pass);
 
     let mut readback = VulkanBuffer::new(
         &device,
@@ -595,8 +657,6 @@ fn offscreen_triangle_draw_copy_readback_is_deterministic_and_validation_clean()
 
     drop(graphics_pipeline);
     drop(pipeline_layout);
-    drop(fragment_shader);
-    drop(vertex_shader);
     drop(framebuffer);
     drop(render_pass);
     drop(depth_view);

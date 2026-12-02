@@ -77,8 +77,8 @@ impl Ray {
 }
 
 /// 48-byte repr(C) node compatible with a std430 storage-buffer array.
-/// Leaves have metadata[3] > 0 and use metadata[2..4] as an index range.
-/// Internal nodes have metadata[3] == 0 and store child indices in metadata[0..2].
+/// Leaves have `metadata[3] > 0` and use `metadata[2..4]` as an index range.
+/// Internal nodes have `metadata[3] == 0` and store child indices in `metadata[0..2]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C, align(16))]
 pub struct BvhNode {

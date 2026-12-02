@@ -143,13 +143,13 @@ pub struct PathEnvironmentNeeParameters {
 
 /// Vulkan compute pipeline for environment NEE and BVH visibility.
 pub struct VulkanPathEnvironmentNee<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 impl<'pipeline, 'layouts, 'device> VulkanPathEnvironmentNee<'pipeline, 'layouts, 'device> {
     /// Creates the eight-storage-buffer compute pipeline.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathEnvironmentNeeError> {
         Ok(Self {

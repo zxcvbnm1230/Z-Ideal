@@ -9,8 +9,8 @@ use z_ideal_assets::{
 use z_ideal_renderer::{
     BufferDescriptorWrite, CommandBufferRecording, DescriptorResourceLease,
     DescriptorResourceWrite, GraphicsPipelineConfig, ImageDescriptorWrite, TextureColorSpace,
-    TextureUploadError, VulkanBuffer, VulkanDescriptorSet, VulkanDevice, VulkanError,
-    VulkanImageView, VulkanSampler, VulkanTexture2D,
+    TextureUploadError, VulkanBuffer, VulkanDescriptorSet, VulkanDescriptorSetOwned, VulkanDevice,
+    VulkanError, VulkanImageView, VulkanSampler, VulkanTexture2D,
 };
 
 /// Byte size of the std140 material block shared with `gltf_pbr.frag`.
@@ -548,6 +548,77 @@ pub fn write_gltf_pbr_scene_descriptor<'set, 'resource, 'image, 'pool, 'layout, 
     environment: GltfPbrEnvironmentResources<'resource, 'image, 'device>,
 ) -> Result<
     DescriptorResourceLease<'set, 'resource, 'image, 'pool, 'layout, 'device>,
+    GltfMaterialError,
+> {
+    validate_scene_uniform(scene)?;
+    let bindings = &descriptor_set.layout().config().bindings;
+    if bindings.len() != 5
+        || bindings.iter().any(|binding| {
+            let expected_type = if binding.binding == 0 {
+                vk::DescriptorType::UNIFORM_BUFFER
+            } else {
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+            };
+            binding.binding > 4
+                || binding.descriptor_type != expected_type
+                || binding.descriptor_count != 1
+                || !binding.stage_flags.contains(vk::ShaderStageFlags::FRAGMENT)
+        })
+    {
+        return Err(GltfMaterialError::DescriptorLayoutMismatch);
+    }
+    if uniform_buffer.size() < 432 {
+        return Err(GltfMaterialError::UniformBufferTooSmall);
+    }
+    uniform_buffer.write(0, &scene.to_std140_bytes())?;
+    Ok(descriptor_set.write_descriptors(&[
+        DescriptorResourceWrite::Buffer(BufferDescriptorWrite {
+            binding: 0,
+            array_element: 0,
+            buffer: uniform_buffer,
+            offset: 0,
+            range: 432,
+        }),
+        DescriptorResourceWrite::Image(ImageDescriptorWrite {
+            binding: 1,
+            array_element: 0,
+            view: environment.diffuse_irradiance.view,
+            sampler: Some(environment.diffuse_irradiance.sampler),
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }),
+        DescriptorResourceWrite::Image(ImageDescriptorWrite {
+            binding: 2,
+            array_element: 0,
+            view: environment.prefiltered_specular.view,
+            sampler: Some(environment.prefiltered_specular.sampler),
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }),
+        DescriptorResourceWrite::Image(ImageDescriptorWrite {
+            binding: 3,
+            array_element: 0,
+            view: environment.directional_shadow.view,
+            sampler: Some(environment.directional_shadow.sampler),
+            image_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        }),
+        DescriptorResourceWrite::Image(ImageDescriptorWrite {
+            binding: 4,
+            array_element: 0,
+            view: environment.screen_space_ao.view,
+            sampler: Some(environment.screen_space_ao.sampler),
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }),
+    ])?)
+}
+
+/// Owned-set counterpart to [`write_gltf_pbr_scene_descriptor`]. The set retains its
+/// pool/layout owners, while this lease retains the scene buffer and environment views.
+pub fn write_gltf_pbr_scene_descriptor_owned<'set, 'resource, 'image>(
+    descriptor_set: &'set mut VulkanDescriptorSetOwned,
+    uniform_buffer: &'resource mut VulkanBuffer<'static>,
+    scene: GltfPbrSceneUniform,
+    environment: GltfPbrEnvironmentResources<'resource, 'image, 'static>,
+) -> Result<
+    DescriptorResourceLease<'set, 'resource, 'image, 'static, 'static, 'static>,
     GltfMaterialError,
 > {
     validate_scene_uniform(scene)?;
@@ -1159,6 +1230,77 @@ pub fn write_gltf_material_descriptors<'set, 'resource, 'image, 'pool, 'layout, 
     GltfMaterialError,
 > {
     write_gltf_material_descriptors_with_uniform(
+        descriptor_set,
+        uniform_buffer,
+        material,
+        GltfMaterialUniform::from(material),
+        textures,
+    )
+}
+
+/// Owned-set counterpart to [`write_gltf_material_descriptors_with_uniform`].
+pub fn write_gltf_material_descriptors_with_uniform_owned<'set, 'resource, 'image>(
+    descriptor_set: &'set mut VulkanDescriptorSetOwned,
+    uniform_buffer: &'resource mut VulkanBuffer<'static>,
+    material: &ImportedMaterial,
+    uniform: GltfMaterialUniform,
+    textures: GltfMaterialTextureResources<'resource, 'image, 'static>,
+) -> Result<
+    DescriptorResourceLease<'set, 'resource, 'image, 'static, 'static, 'static>,
+    GltfMaterialError,
+> {
+    validate_imported_material(material)?;
+    validate_material_uniform(uniform)?;
+    let layout = descriptor_set.layout().config();
+    if layout.bindings.len() != 6
+        || layout.bindings.iter().any(|binding| {
+            let expected_type = if binding.binding == 0 {
+                vk::DescriptorType::UNIFORM_BUFFER
+            } else {
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+            };
+            binding.binding > 5
+                || binding.descriptor_type != expected_type
+                || binding.descriptor_count != 1
+                || !binding.stage_flags.contains(vk::ShaderStageFlags::FRAGMENT)
+        })
+    {
+        return Err(GltfMaterialError::DescriptorLayoutMismatch);
+    }
+    validate_material_uniform_buffer_size(uniform_buffer.size())?;
+    uniform_buffer.write(0, &uniform.to_std140_bytes())?;
+    let mut writes = Vec::with_capacity(6);
+    writes.push(DescriptorResourceWrite::Buffer(BufferDescriptorWrite {
+        binding: 0,
+        array_element: 0,
+        buffer: uniform_buffer,
+        offset: 0,
+        range: GLTF_MATERIAL_UNIFORM_SIZE as u64,
+    }));
+    for (index, texture) in textures.ordered().into_iter().enumerate() {
+        writes.push(DescriptorResourceWrite::Image(ImageDescriptorWrite {
+            binding: u32::try_from(index + 1)
+                .map_err(|_| GltfMaterialError::DescriptorLayoutMismatch)?,
+            array_element: 0,
+            view: texture.view,
+            sampler: Some(texture.sampler),
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }));
+    }
+    Ok(descriptor_set.write_descriptors(&writes)?)
+}
+
+/// Writes a glTF material with default Principled controls into an owned descriptor set.
+pub fn write_gltf_material_descriptors_owned<'set, 'resource, 'image>(
+    descriptor_set: &'set mut VulkanDescriptorSetOwned,
+    uniform_buffer: &'resource mut VulkanBuffer<'static>,
+    material: &ImportedMaterial,
+    textures: GltfMaterialTextureResources<'resource, 'image, 'static>,
+) -> Result<
+    DescriptorResourceLease<'set, 'resource, 'image, 'static, 'static, 'static>,
+    GltfMaterialError,
+> {
+    write_gltf_material_descriptors_with_uniform_owned(
         descriptor_set,
         uniform_buffer,
         material,

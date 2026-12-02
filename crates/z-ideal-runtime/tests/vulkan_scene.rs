@@ -17,8 +17,8 @@ use z_ideal_renderer::{
     TextureColorSpace, TextureUploadError, VulkanBuffer, VulkanCommandPool, VulkanConfig,
     VulkanDescriptorPool, VulkanDescriptorSetLayout, VulkanDevice, VulkanEnvironmentCube,
     VulkanFramebuffer, VulkanGraphicsPipeline, VulkanHdrColorTarget, VulkanImage, VulkanInstance,
-    VulkanPipelineLayout, VulkanQueue, VulkanRenderPass, VulkanSampler, VulkanShaderModule,
-    VulkanTexture2D, compile_glsl,
+    VulkanOffscreenTarget, VulkanPipelineCache, VulkanPipelineLayout, VulkanQueue,
+    VulkanRenderPass, VulkanSampler, VulkanShaderModule, VulkanTexture2D, compile_glsl,
 };
 use z_ideal_runtime::{
     GltfMaterialTextureBinding, GltfMaterialTextureCache, GltfMaterialTextureSlot,
@@ -1001,6 +1001,7 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
             },
         )
         .expect("create material uniform buffer");
+        let material_buffer_handle = material_buffer.handle();
         let mut alternate_material_buffer = VulkanBuffer::new(
             &device,
             BufferConfig {
@@ -1047,45 +1048,47 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
             fallback_views.descriptor_resources(&fallback_textures),
         )
         .expect("write alternate Principled clearcoat material descriptors");
+        let scene_uniform = GltfPbrSceneUniform {
+            camera_position: [0.0, 0.0, 5.0],
+            light_direction: [0.0, 0.0, -1.0],
+            light_intensity: 1.0,
+            light_color: [1.0, 1.0, 1.0],
+            ambient_color: [0.0, 0.0, 0.0],
+            environment_intensity: 1.0,
+            environment_max_lod: (specular_cube.mip_levels() - 1) as f32,
+            light_view_projection: (scene.projection * scene.view).to_cols_array_2d(),
+            shadow_parameters: [1.0, 0.001, 1.0, 1.0],
+            local_lights: [
+                GltfPbrLocalLight {
+                    position: [0.0, 0.0, 2.0],
+                    range: 10.0,
+                    color: [0.2, 0.3, 0.4],
+                    intensity: 0.5,
+                    direction: [0.0, 0.0, -1.0],
+                    inner_cone_cos: 0.9,
+                    outer_cone_cos: 0.8,
+                    kind: GltfPbrLocalLightKind::Spot,
+                },
+                GltfPbrLocalLight {
+                    position: [1.0, 0.0, 2.0],
+                    range: 10.0,
+                    color: [0.4, 0.2, 0.1],
+                    intensity: 0.25,
+                    direction: [0.0, 0.0, -1.0],
+                    inner_cone_cos: 1.0,
+                    outer_cone_cos: 0.0,
+                    kind: GltfPbrLocalLightKind::Point,
+                },
+                GltfPbrLocalLight::default(),
+                GltfPbrLocalLight::default(),
+            ],
+            local_light_count: 2,
+        };
+        let scene_buffer_handle = scene_buffer.handle();
         let scene_lease = write_gltf_pbr_scene_descriptor(
             &mut scene_set,
             &mut scene_buffer,
-            GltfPbrSceneUniform {
-                camera_position: [0.0, 0.0, 5.0],
-                light_direction: [0.0, 0.0, -1.0],
-                light_intensity: 1.0,
-                light_color: [1.0, 1.0, 1.0],
-                ambient_color: [0.0, 0.0, 0.0],
-                environment_intensity: 1.0,
-                environment_max_lod: (specular_cube.mip_levels() - 1) as f32,
-                light_view_projection: (scene.projection * scene.view).to_cols_array_2d(),
-                shadow_parameters: [1.0, 0.001, 1.0, 1.0],
-                local_lights: [
-                    GltfPbrLocalLight {
-                        position: [0.0, 0.0, 2.0],
-                        range: 10.0,
-                        color: [0.2, 0.3, 0.4],
-                        intensity: 0.5,
-                        direction: [0.0, 0.0, -1.0],
-                        inner_cone_cos: 0.9,
-                        outer_cone_cos: 0.8,
-                        kind: GltfPbrLocalLightKind::Spot,
-                    },
-                    GltfPbrLocalLight {
-                        position: [1.0, 0.0, 2.0],
-                        range: 10.0,
-                        color: [0.4, 0.2, 0.1],
-                        intensity: 0.25,
-                        direction: [0.0, 0.0, -1.0],
-                        inner_cone_cos: 1.0,
-                        outer_cone_cos: 0.0,
-                        kind: GltfPbrLocalLightKind::Point,
-                    },
-                    GltfPbrLocalLight::default(),
-                    GltfPbrLocalLight::default(),
-                ],
-                local_light_count: 2,
-            },
+            scene_uniform,
             GltfPbrEnvironmentResources {
                 diffuse_irradiance: z_ideal_runtime::GltfMaterialTextureResource {
                     view: &irradiance_view,
@@ -1109,79 +1112,25 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
 
         let (vertex_artifact, fragment_artifact) =
             compile_gltf_pbr_shaders().expect("compile standard glTF PBR shader pair");
-        let vertex_shader =
-            VulkanShaderModule::new(&device, vertex_artifact).expect("create PBR vertex module");
-        let fragment_shader = VulkanShaderModule::new(&device, fragment_artifact)
-            .expect("create PBR fragment module");
+        let vertex_shader = VulkanShaderModule::new_owned(&device, vertex_artifact)
+            .expect("create owned PBR vertex module");
+        let fragment_shader = VulkanShaderModule::new_owned(&device, fragment_artifact)
+            .expect("create owned PBR fragment module");
         let push_constants = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)
             .offset(0)
             .size(128)];
-        let pipeline_layout =
-            VulkanPipelineLayout::new(&device, &[&material_layout, &scene_layout], &push_constants)
-                .expect("create reflected PBR pipeline layout");
-        let color_config = ImageConfig {
-            image_type: vk::ImageType::TYPE_2D,
-            extent: vk::Extent3D {
-                width: 32,
-                height: 32,
-                depth: 1,
-            },
-            format: vk::Format::R8G8B8A8_UNORM,
-            mip_levels: 1,
-            array_layers: 1,
-            samples: vk::SampleCountFlags::TYPE_1,
-            tiling: vk::ImageTiling::OPTIMAL,
-            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-            flags: vk::ImageCreateFlags::empty(),
-        };
-        let color_image =
-            VulkanImage::new(&device, color_config).expect("create PBR readback color image");
-        let color_view = color_image
-            .create_view(ImageViewConfig::default())
-            .expect("create PBR readback color view");
-        let render_pass = VulkanRenderPass::new(
-            &device,
-            RenderPassConfig {
-                attachments: vec![RenderPassAttachmentConfig {
-                    format: color_config.format,
-                    samples: vk::SampleCountFlags::TYPE_1,
-                    load_op: vk::AttachmentLoadOp::CLEAR,
-                    store_op: vk::AttachmentStoreOp::STORE,
-                    stencil_load_op: vk::AttachmentLoadOp::DONT_CARE,
-                    stencil_store_op: vk::AttachmentStoreOp::DONT_CARE,
-                    initial_layout: vk::ImageLayout::UNDEFINED,
-                    final_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                }],
-                subpasses: vec![RenderPassSubpassConfig {
-                    color_attachments: vec![RenderPassAttachmentReference {
-                        attachment: 0,
-                        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    }],
-                    ..RenderPassSubpassConfig::default()
-                }],
-                dependencies: vec![RenderPassDependency {
-                    source_subpass: 0,
-                    destination_subpass: vk::SUBPASS_EXTERNAL,
-                    source_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    destination_stage_mask: vk::PipelineStageFlags::TRANSFER,
-                    source_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    destination_access_mask: vk::AccessFlags::TRANSFER_READ,
-                    flags: vk::DependencyFlags::BY_REGION,
-                }],
-            },
-        )
-        .expect("create PBR render pass");
-        let framebuffer = VulkanFramebuffer::new(
-            &render_pass,
-            &[&color_view],
-            vk::Extent2D {
-                width: 32,
-                height: 32,
-            },
-            1,
-        )
-        .expect("create PBR framebuffer");
+        let pipeline_layout = Arc::new(
+            VulkanPipelineLayout::new_owned(
+                device.clone(),
+                &[&material_layout, &scene_layout],
+                &push_constants,
+            )
+            .expect("create owned reflected PBR pipeline layout"),
+        );
+        let mut offscreen_target =
+            VulkanOffscreenTarget::new(&device, 32, 32).expect("create PBR offscreen viewport");
+        let render_pass = offscreen_target.render_pass();
         let pipeline_config = GraphicsPipelineConfig {
             vertex_bindings: vec![z_ideal_renderer::MeshGpu::vertex_binding()],
             vertex_attributes: z_ideal_renderer::MeshGpu::vertex_attributes().to_vec(),
@@ -1196,34 +1145,46 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
             vk::ImageLayout::GENERAL;
         let pipeline_render_pass = VulkanRenderPass::new(&device, compatible_pipeline_config)
             .expect("create distinct but compatible PBR pipeline render pass");
-        let scene_renderer = VulkanSceneRenderer::new(
-            &pipeline_layout,
+        let pipeline_cache =
+            VulkanPipelineCache::new(&device).expect("create PBR graphics pipeline cache");
+        let scene_renderer = VulkanSceneRenderer::new_owned_with_cache(
+            pipeline_layout.clone(),
             &vertex_shader,
             &fragment_shader,
             &pipeline_render_pass,
+            &pipeline_cache,
             &pipeline_config,
         )
-        .expect("create four-variant runtime PBR scene renderer against compatible pass");
+        .expect("create four persistent PBR pipelines against compatible pass");
+        assert!(scene_renderer.is_compatible_with(render_pass));
+        assert!(scene_renderer.is_compatible_with(&pipeline_render_pass));
+        let mut incompatible_config = pipeline_render_pass.config().clone();
+        incompatible_config.attachments[0].format = vk::Format::B8G8R8A8_UNORM;
+        let incompatible_render_pass = VulkanRenderPass::new(&device, incompatible_config)
+            .expect("create format-incompatible PBR render pass");
+        assert!(!scene_renderer.is_compatible_with(&incompatible_render_pass));
 
-        let mut readback = VulkanBuffer::new(
-            &device,
-            BufferConfig {
-                size: 32 * 32 * 4,
-                usage: vk::BufferUsageFlags::TRANSFER_DST,
-                memory: BufferMemoryLocation::Readback,
-            },
+        // A swapchain attachment-format change must rebuild the actual four-pipeline
+        // renderer against the new compatibility signature, not merely invalidate a
+        // boolean while continuing to bind pipelines created for the old pass.
+        let rebuilt_scene_renderer = VulkanSceneRenderer::new_owned_with_cache(
+            pipeline_layout.clone(),
+            &vertex_shader,
+            &fragment_shader,
+            &incompatible_render_pass,
+            &pipeline_cache,
+            &pipeline_config,
         )
-        .expect("create PBR pixel readback buffer");
+        .expect("rebuild all PBR pipeline variants for incompatible attachment format");
+        assert!(rebuilt_scene_renderer.is_compatible_with(&incompatible_render_pass));
+        assert!(!rebuilt_scene_renderer.is_compatible_with(&pipeline_render_pass));
+        assert!(!scene_renderer.is_compatible_with(&incompatible_render_pass));
+
         let command_pool = VulkanCommandPool::new(&device, CommandPoolConfig::default())
             .expect("create PBR draw command pool");
         let mut command_buffer = command_pool
             .allocate_primary()
             .expect("allocate PBR draw command buffer");
-        let clear = [vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: [0.0, 0.0, 0.0, 1.0],
-            },
-        }];
         let mut recording = command_buffer
             .begin(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
             .expect("begin PBR command recording");
@@ -1278,109 +1239,171 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
         recording
             .end_render_pass()
             .expect("finish neutral AO clear pass");
-        recording
-            .begin_render_pass(&render_pass, &framebuffer, &clear)
-            .expect("begin PBR render pass");
-        let draw_queue = gpu_scene
-            .build_pbr_render_queue(&scene)
-            .expect("build frontend PBR draw queue");
-        let mut material_draw_index = 0;
-        let draws = scene_renderer
-            .record(
-                &gpu_scene,
-                &draw_queue,
-                &mut recording,
-                scene_lease.as_ref(),
-                VulkanSceneViewport {
-                    viewport: vk::Viewport {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 32.0,
-                        height: 32.0,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    },
-                    scissor: vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D {
-                            width: 32,
-                            height: 32,
-                        },
-                    },
-                },
-                |_, recording, layout| {
-                    let selected_material = if material_draw_index == 0 {
-                        material_draw_index += 1;
-                        material_lease.as_ref()
-                    } else {
-                        material_draw_index += 1;
-                        alternate_material_lease.as_ref()
-                    };
-                    recording.bind_descriptor_sets(
-                        vk::PipelineBindPoint::GRAPHICS,
-                        layout,
-                        0,
-                        &[selected_material],
-                        &[],
-                    )
-                },
-            )
-            .expect("record material-bound runtime PBR scene");
-        assert_eq!(draws, 2);
-        assert_eq!(
-            material_draw_index, 2,
-            "material binder runs for each primitive"
-        );
-        recording.end_render_pass().expect("end PBR render pass");
-        let copy_region = [vk::BufferImageCopy::default()
-            .buffer_offset(0)
-            .buffer_row_length(0)
-            .buffer_image_height(0)
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .mip_level(0)
-                    .base_array_layer(0)
-                    .layer_count(1),
-            )
-            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-            .image_extent(color_config.extent)];
-        recording
-            .copy_image_to_buffer(
-                &color_image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                &readback,
-                &copy_region,
-            )
-            .expect("copy PBR output to host readback");
-        recording
-            .pipeline_barrier(
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &[BufferBarrier {
-                    buffer: &readback,
-                    source_access: vk::AccessFlags::TRANSFER_WRITE,
-                    destination_access: vk::AccessFlags::HOST_READ,
-                    offset: 0,
-                    size: vk::WHOLE_SIZE,
-                }],
-                &[],
-            )
-            .expect("make PBR pixels visible to host");
-        let executable = recording.end().expect("finish PBR draw command buffer");
+        // Finish the shadow/AO prepasses before recording the PBR viewport frame.
+        let executable = recording
+            .end()
+            .expect("finish shadow and AO prepass command buffer");
         let mut submission = VulkanQueue::graphics(&device)
             .submit(executable, &[], &[], &[])
-            .expect("submit PBR material draw");
+            .expect("submit shadow and AO prepasses");
         assert_eq!(
-            submission.wait(u64::MAX).expect("wait for PBR draw"),
+            submission
+                .wait(u64::MAX)
+                .expect("wait for shadow and AO prepasses"),
             FenceWaitResult::Signaled
         );
         drop(submission);
-        let mut pixels = vec![0_u8; 32 * 32 * 4];
-        readback
-            .read(0, &mut pixels)
-            .expect("read PBR output pixels");
+
+        struct PbrViewportRecorder<'resources> {
+            meshes: &'resources VulkanSceneMeshes,
+            scene: &'resources RenderSceneSnapshot,
+            renderer: &'resources VulkanSceneRenderer<'static, 'static, 'static>,
+            scene_descriptor: z_ideal_renderer::DescriptorSetLeaseRef<'resources>,
+            material: z_ideal_renderer::DescriptorSetLeaseRef<'resources>,
+            alternate_material: z_ideal_renderer::DescriptorSetLeaseRef<'resources>,
+            viewport: VulkanSceneViewport,
+            material_draw_index: usize,
+        }
+
+        impl<'resources> z_ideal_renderer::VulkanOffscreenSceneRecorder<'resources, 'static>
+            for PbrViewportRecorder<'resources>
+        {
+            type Output = usize;
+            type Error = z_ideal_runtime::VulkanSceneFrameError;
+
+            fn record<'recording, 'pool, 'recording_device>(
+                &'recording mut self,
+                recording: &mut z_ideal_renderer::CommandBufferRecording<
+                    'recording,
+                    'pool,
+                    'recording_device,
+                >,
+                framebuffer: &'recording VulkanFramebuffer<'_, '_, '_, 'recording_device>,
+                clear_values: &[vk::ClearValue],
+            ) -> Result<usize, Self::Error>
+            where
+                'resources: 'recording,
+                'recording_device: 'recording,
+            {
+                self.meshes.record_upload_barriers(recording)?;
+                recording.begin_render_pass(
+                    framebuffer.render_pass(),
+                    framebuffer,
+                    clear_values,
+                )?;
+                let draws = self.renderer.record(
+                    self.meshes,
+                    &self.meshes.build_pbr_render_queue(self.scene)?,
+                    recording,
+                    self.scene_descriptor,
+                    self.viewport,
+                    |_, recording, layout| {
+                        let selected_material = if self.material_draw_index == 0 {
+                            self.material_draw_index += 1;
+                            self.material
+                        } else {
+                            self.material_draw_index += 1;
+                            self.alternate_material
+                        };
+                        recording.bind_descriptor_sets(
+                            vk::PipelineBindPoint::GRAPHICS,
+                            layout,
+                            0,
+                            &[selected_material],
+                            &[],
+                        )
+                    },
+                )?;
+                recording.end_render_pass()?;
+                Ok(draws)
+            }
+        }
+
+        let mut recorder = PbrViewportRecorder {
+            meshes: &gpu_scene,
+            scene: &scene,
+            renderer: &scene_renderer,
+            scene_descriptor: scene_lease.as_ref(),
+            material: material_lease.as_ref(),
+            alternate_material: alternate_material_lease.as_ref(),
+            viewport: VulkanSceneViewport {
+                viewport: vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 32.0,
+                    height: 32.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                scissor: vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: 32,
+                        height: 32,
+                    },
+                },
+            },
+            material_draw_index: 0,
+        };
+        let (draws, viewport_pixels) = offscreen_target
+            .render_with([0.0, 0.0, 0.0, 1.0], &mut recorder)
+            .expect("render PBR scene through the CPU-presentable offscreen bridge");
+        assert_eq!([viewport_pixels.width, viewport_pixels.height], [32, 32]);
+        let pixels = viewport_pixels.rgba8;
+        assert_eq!(draws, 2);
+        assert_eq!(
+            recorder.material_draw_index, 2,
+            "material binder runs for each primitive"
+        );
+        // The prior frame is complete, so the same material descriptor set and
+        // uniform buffer can be safely rewritten for the next frame.
+        let material_set_handle = material_lease.handle();
+        drop(material_lease);
+        let next_material_lease = write_gltf_material_descriptors(
+            &mut material_set,
+            &mut material_buffer,
+            material,
+            texture_views.descriptor_resources(&material_textures),
+        )
+        .expect("rewrite persistent material descriptor set for next frame");
+        assert_eq!(next_material_lease.handle(), material_set_handle);
+        drop(next_material_lease);
+        assert_eq!(material_buffer.handle(), material_buffer_handle);
+
+        // The same scene descriptor set and uniform buffer are also rewritten only
+        // after the previous submission fence has signaled.
+        let scene_set_handle = scene_lease.handle();
+        drop(scene_lease);
+        let mut next_frame_scene = scene_uniform;
+        next_frame_scene.camera_position = [0.25, 0.5, 5.0];
+        let next_scene_lease = write_gltf_pbr_scene_descriptor(
+            &mut scene_set,
+            &mut scene_buffer,
+            next_frame_scene,
+            GltfPbrEnvironmentResources {
+                diffuse_irradiance: z_ideal_runtime::GltfMaterialTextureResource {
+                    view: &irradiance_view,
+                    sampler: irradiance_cube.sampler(),
+                },
+                prefiltered_specular: z_ideal_runtime::GltfMaterialTextureResource {
+                    view: &specular_view,
+                    sampler: specular_cube.sampler(),
+                },
+                directional_shadow: z_ideal_runtime::GltfMaterialTextureResource {
+                    view: &shadow_view,
+                    sampler: &shadow_sampler,
+                },
+                screen_space_ao: z_ideal_runtime::GltfMaterialTextureResource {
+                    view: &ao_view,
+                    sampler: &ao_sampler,
+                },
+            },
+        )
+        .expect("rewrite persistent scene descriptor set for next frame");
+        let next_scene_set_handle = next_scene_lease.handle();
+        drop(next_scene_lease);
+        assert_eq!(next_scene_set_handle, scene_set_handle);
+        assert_eq!(scene_buffer.handle(), scene_buffer_handle);
         std::fs::write("/tmp/zideal-pbr-reference.rgba8", &pixels)
             .expect("write temporary two-material PBR reference");
         std::fs::write("/tmp/zideal-pbr-reference.rgba8", &pixels)
@@ -1439,9 +1462,7 @@ fn gltf_pbr_material_descriptors_and_shader_pipeline_record_validation_clean() {
             "PBR reference image exceeded tolerance at {outlier_pixels} pixels (limit {MAX_OUTLIER_PIXELS})"
         );
 
-        drop(material_lease);
         drop(alternate_material_lease);
-        drop(scene_lease);
     } // All device-owned resources are dropped before the logical device.
     drop(device);
     let errors: Vec<_> = instance

@@ -102,22 +102,67 @@ impl VulkanSceneViewport {
 
 /// Reusable runtime PBR renderer with opaque/masked/blended and sidedness variants.
 ///
-/// The renderer borrows the caller's pipeline layout, shader modules, and render pass.
-/// It owns four fixed-function pipeline variants and chooses one per primitive from
-/// its imported material. Render-target allocation, render-pass/framebuffer lifetime,
-/// scene/material descriptor resources, and frame synchronization remain explicit.
+/// The renderer owns four fixed-function pipeline variants. `new` borrows the
+/// caller's pipeline layout, while `new_owned_with_cache` retains shared ownership
+/// for persistent application renderers. Shader modules and the creation render pass
+/// are needed only during construction; each pipeline retains its render-pass
+/// compatibility signature so it can be reused with a distinct compatible pass.
+/// Render-target allocation, descriptor resources, and frame synchronization remain
+/// explicit.
+enum ScenePipelineLayout<'pipeline> {
+    Borrowed(&'pipeline VulkanPipelineLayout),
+    Owned(std::sync::Arc<VulkanPipelineLayout>),
+}
+
 pub struct VulkanSceneRenderer<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: ScenePipelineLayout<'pipeline>,
     pipelines: Vec<VulkanGraphicsPipeline<'pipeline, 'layouts, 'device>>,
 }
 
 impl<'pipeline, 'layouts, 'device> VulkanSceneRenderer<'pipeline, 'layouts, 'device> {
     /// Creates opaque/masked and blended variants for single- and double-sided materials.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
-        vertex_shader: &'pipeline VulkanShaderModule<'device>,
-        fragment_shader: &'pipeline VulkanShaderModule<'device>,
-        render_pass: &'pipeline VulkanRenderPass,
+        layout: &'pipeline VulkanPipelineLayout,
+        vertex_shader: &VulkanShaderModule<'device>,
+        fragment_shader: &VulkanShaderModule<'device>,
+        render_pass: &VulkanRenderPass,
+        base_config: &GraphicsPipelineConfig,
+    ) -> Result<Self, VulkanSceneRendererError> {
+        Self::create(
+            layout,
+            vertex_shader,
+            fragment_shader,
+            render_pass,
+            None,
+            base_config,
+        )
+    }
+
+    /// Creates material variants using a persistent device-owned pipeline cache.
+    pub fn new_with_cache(
+        layout: &'pipeline VulkanPipelineLayout,
+        vertex_shader: &VulkanShaderModule<'device>,
+        fragment_shader: &VulkanShaderModule<'device>,
+        render_pass: &VulkanRenderPass,
+        cache: &'_ z_ideal_renderer::VulkanPipelineCache,
+        base_config: &GraphicsPipelineConfig,
+    ) -> Result<Self, VulkanSceneRendererError> {
+        Self::create(
+            layout,
+            vertex_shader,
+            fragment_shader,
+            render_pass,
+            Some(cache),
+            base_config,
+        )
+    }
+
+    fn create(
+        layout: &'pipeline VulkanPipelineLayout,
+        vertex_shader: &VulkanShaderModule<'device>,
+        fragment_shader: &VulkanShaderModule<'device>,
+        render_pass: &VulkanRenderPass,
+        cache: Option<&z_ideal_renderer::VulkanPipelineCache>,
         base_config: &GraphicsPipelineConfig,
     ) -> Result<Self, VulkanSceneRendererError> {
         let color_attachment_count = render_pass
@@ -140,15 +185,48 @@ impl<'pipeline, 'layouts, 'device> VulkanSceneRenderer<'pipeline, 'layouts, 'dev
                 double_sided,
                 color_attachment_count,
             )?;
-            pipelines.push(VulkanGraphicsPipeline::new(
-                layout,
-                vertex_shader,
-                fragment_shader,
-                render_pass,
-                &config,
-            )?);
+            let pipeline = if let Some(cache) = cache {
+                VulkanGraphicsPipeline::new_with_cache(
+                    layout,
+                    vertex_shader,
+                    fragment_shader,
+                    render_pass,
+                    cache,
+                    &config,
+                )?
+            } else {
+                VulkanGraphicsPipeline::new(
+                    layout,
+                    vertex_shader,
+                    fragment_shader,
+                    render_pass,
+                    &config,
+                )?
+            };
+            pipelines.push(pipeline);
         }
-        Ok(Self { layout, pipelines })
+        Ok(Self {
+            layout: ScenePipelineLayout::Borrowed(layout),
+            pipelines,
+        })
+    }
+
+    /// Reports whether all retained material pipelines match a replacement render pass.
+    ///
+    /// This allows swapchain recreation to reuse pipelines when attachment formats and
+    /// subpass compatibility are unchanged, and rebuild them when the surface format changes.
+    #[must_use]
+    pub fn is_compatible_with(&self, render_pass: &VulkanRenderPass) -> bool {
+        self.pipelines
+            .iter()
+            .all(|pipeline| pipeline.is_compatible_with(render_pass))
+    }
+
+    fn layout(&self) -> &VulkanPipelineLayout {
+        match &self.layout {
+            ScenePipelineLayout::Borrowed(layout) => layout,
+            ScenePipelineLayout::Owned(layout) => layout.as_ref(),
+        }
     }
 
     fn pipeline_index(material: Option<&ImportedMaterial>) -> usize {
@@ -179,11 +257,11 @@ impl<'pipeline, 'layouts, 'device> VulkanSceneRenderer<'pipeline, 'layouts, 'dev
     /// primitives without an imported material). Viewport/scissor
     /// are rebound only after pipeline switches. If a callback or draw fails, discard
     /// the command buffer rather than submitting a partially recorded frame.
-    pub fn record<'recording, 'pool, F>(
+    pub fn record<'recording, 'pool, 'recording_device, F>(
         &'recording self,
         meshes: &'recording VulkanSceneMeshes,
         queue: &PbrSceneRenderQueue,
-        recording: &mut CommandBufferRecording<'recording, 'pool, 'device>,
+        recording: &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
         scene_descriptor: DescriptorSetLeaseRef<'recording>,
         viewport: VulkanSceneViewport,
         mut bind_material: F,
@@ -191,8 +269,8 @@ impl<'pipeline, 'layouts, 'device> VulkanSceneRenderer<'pipeline, 'layouts, 'dev
     where
         F: FnMut(
             Option<&'recording ImportedMaterial>,
-            &mut CommandBufferRecording<'recording, 'pool, 'device>,
-            &'recording VulkanPipelineLayout<'layouts, 'device>,
+            &mut CommandBufferRecording<'recording, 'pool, 'recording_device>,
+            &'recording VulkanPipelineLayout,
         ) -> Result<(), VulkanError>,
     {
         viewport.validate()?;
@@ -201,7 +279,7 @@ impl<'pipeline, 'layouts, 'device> VulkanSceneRenderer<'pipeline, 'layouts, 'dev
         Ok(meshes.record_pbr_draw_queue(
             queue,
             recording,
-            self.layout,
+            self.layout(),
             |material, recording, layout| {
                 let pipeline_index = Self::pipeline_index(material);
                 if active_pipeline != Some(pipeline_index) {
@@ -223,6 +301,51 @@ impl<'pipeline, 'layouts, 'device> VulkanSceneRenderer<'pipeline, 'layouts, 'dev
                 bind_material(material, recording, layout)
             },
         )?)
+    }
+}
+
+impl VulkanSceneRenderer<'static, 'static, 'static> {
+    /// Creates and retains all four material pipelines with shared pipeline-layout ownership.
+    pub fn new_owned_with_cache(
+        layout: std::sync::Arc<VulkanPipelineLayout>,
+        vertex_shader: &VulkanShaderModule<'static>,
+        fragment_shader: &VulkanShaderModule<'static>,
+        render_pass: &VulkanRenderPass,
+        cache: &z_ideal_renderer::VulkanPipelineCache,
+        base_config: &GraphicsPipelineConfig,
+    ) -> Result<Self, VulkanSceneRendererError> {
+        let color_attachment_count = render_pass
+            .color_attachment_count(base_config.subpass)
+            .ok_or(VulkanSceneRendererError::MissingColorAttachment)?;
+        let color_attachment_count = usize::try_from(color_attachment_count)
+            .map_err(|_| VulkanSceneRendererError::MissingColorAttachment)?;
+        if color_attachment_count == 0 {
+            return Err(VulkanSceneRendererError::MissingColorAttachment);
+        }
+        let mut pipelines = Vec::with_capacity(4);
+        for (alpha_blend, double_sided) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut config = base_config.clone();
+            apply_gltf_material_pipeline_variant(
+                &mut config,
+                alpha_blend,
+                double_sided,
+                color_attachment_count,
+            )?;
+            pipelines.push(VulkanGraphicsPipeline::new_owned_with_cache(
+                layout.clone(),
+                vertex_shader,
+                fragment_shader,
+                render_pass,
+                cache,
+                &config,
+            )?);
+        }
+        Ok(Self {
+            layout: ScenePipelineLayout::Owned(layout),
+            pipelines,
+        })
     }
 }
 

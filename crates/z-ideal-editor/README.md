@@ -56,7 +56,9 @@ This API provides scene-state isolation, not yet a graphical play/stop UI.
 
 Launching `z-ideal-editor-app` without a subcommand opens the native egui editor
 window. The editor shell provides Play and Stop controls, a scene hierarchy
-listing, a cooked-script-package mount field, and a script diagnostics panel.
+listing, cooked script/audio package mount fields with a Latest action that finds
+and verifies the newest complete editor-generated package, and a script
+diagnostics panel.
 Play serializes the current authoring world and creates an isolated
 `EditorPlaySession`; Stop runs script shutdown, retains shutdown diagnostics for
 inspection, and releases the runtime session without changing the authoring
@@ -74,11 +76,16 @@ to 16 MiB and canonical paths must remain inside the project root. Project scene
 loading is disabled during play mode; custom component types not registered by
 the editor are reported as load errors rather than discarded.
 
-The Assets panel scans `assets/` for `.gltf`, `.glb` and `.zscene` files, sorts
-entries deterministically, does not follow symbolic links, and enforces depth
-and entry-count limits. glTF Import uses the existing bounded glTF importer and
-transactionally instantiates the declared default glTF scene into the authoring
-World. Imported CPU asset data is retained in an editor-owned cache keyed by
+The Assets panel scans `assets/` for `.gltf`, `.glb`, `.zscene`, `.wav`, `.mp3`,
+`.flac` and `.ogg` files, sorts entries deterministically, does not follow
+symbolic links, and enforces depth and entry-count limits. Filename search is
+case-insensitive and combines with All, Scenes, Models, and Audio type filters;
+filtering does not alter the project catalog or filesystem. Scene documents expose
+an Open action that loads the selected project asset through the same bounded,
+versioned staging path as the Project scene field; opening is disabled during
+Play and canonical paths must remain inside the project root. glTF Import uses
+the existing bounded glTF importer and transactionally instantiates the declared
+default glTF scene into the authoring World. Imported CPU asset data is retained in an editor-owned cache keyed by
 project-relative `AssetUri`. The hierarchy supports nested parent/child
 display, selection, creation, deletion, reparenting, and detaching entities to
 the root. The inspector edits Transform translation/scale, Perspective Camera
@@ -127,21 +134,147 @@ world (authoring world in Edit mode, isolated runtime world in Play mode) and
 extracts a `RenderSceneSnapshot` through the same `extract_render_scene` contract
 used by runtime rendering. It reports extracted mesh-instance and imported-asset
 counts, and invalidates a stale camera selection when the active world changes or
-the selected camera is deleted. The imported glTF regression verifies that the
-viewport snapshot contains the instantiated mesh instances. This connects the
-editor's scene/camera selection to the runtime render-scene extraction layer; it
-does **not** yet render pixels.
+the selected camera is deleted. Imported glTF scenes are rendered through the
+runtime's packaged PBR renderer into the offscreen viewport target; the resulting
+pixels are uploaded into the egui texture beneath the transform gizmo. The
+renderer uses the same material and pipeline implementation as the packaged
+runtime, not a synthetic preview.
 
-The actual Vulkan viewport remains outstanding. `render_vulkan_scene_frame`
-submits PBR draws to a Vulkan swapchain, but the editor UI is rendered by eframe's
-OpenGL (`glow`) backend. Presenting Vulkan to the same native window would
-compete with eframe's OpenGL presentation, and eframe does not expose a supported
-Vulkan image-sharing bridge through this configuration. The next required layer
-is a persistent offscreen Vulkan scene target with explicit readback or an
-explicitly supported texture-sharing path into egui, plus long-lived ownership
-for PBR pipeline, descriptor, material, and environment resources. The panel
-reports this limitation rather than displaying a fabricated preview.
+The editor uses a CPU-backed presentation boundary rather than attempting
+to share Vulkan images with eframe's OpenGL (`glow`) renderer. The renderer's
+`VulkanOffscreenTarget` returns tightly packed RGBA8 `ViewportPixels` after a
+fence-backed transfer/readback. The editor's `ViewportPresentation` validates
+the byte count, creates an egui texture, updates that texture in place for
+same-sized frames, and recreates it when the extent changes. The image is shown
+with aspect ratio preserved and bounded viewport height. Tests cover exact
+RGBA8 channel/alpha mapping, same-size updates, resize, malformed-buffer
+rejection without discarding the last valid texture, and the 256 MiB presentation
+budget.
+
+The editor lazily owns a headless `VulkanContext`, persistent runtime
+`PbrEnvironment`, material texture cache, uploaded scene meshes, and a
+resize-aware `VulkanOffscreenTarget`. When a scene references glTF meshes, the
+editor resolves project-relative source URIs, imports missing CPU assets through
+the bounded importer, uploads material textures, and invokes the runtime's
+packaged PBR offscreen renderer. Fence-backed RGBA8 readback is then uploaded to
+the egui texture and painted behind the transform gizmo in the same viewport
+rectangle. Mesh and texture resources persist across frames; mesh uploads are
+replaced when the scene's referenced mesh set changes, and the offscreen target
+is recreated when the viewport extent changes. Rendering is throttled to 30
+frames per second to limit synchronous readback stalls. The PBR scene/readback
+path has both a runtime PBR validation-layer integration test and an editor-owner
+Vulkan integration test; both were explicitly run and passed on the local Vulkan
+ICD. The current implementation performs rendering and readback on the UI thread;
+asynchronous frame pipelining remains future performance work. No
+Vulkan swapchain is created for the eframe OpenGL window.
 
 The UI uses egui/eframe with its OpenGL (`glow`) backend and winit Wayland
 window integration on Linux. Windows and macOS builds use eframe's native
 platform backends, subject to CI verification.
+
+## Audio asset catalog and package watch
+
+Audio files in the Assets panel expose a Register action. It reads at most the
+importer's 64 MiB per-source limit, validates the logical URI relative to
+`assets/`, imports metadata through `AudioImporter`, and registers the metadata
+in the editor-owned `AssetCatalog`. The catalog is persisted as a bounded,
+versioned JSON document at `.z-ideal/asset-catalog.json`; editor startup loads
+and validates it, and each registration writes a staged file and atomically
+publishes the updated catalog. The panel lists cataloged audio URIs and their
+FNV-1a change-detection fingerprints. Registration does not decode audio or
+create an AudioEmitter; scene emitters continue to reference normalized URIs
+such as `audio/music/theme.ogg`.
+
+The editor executable exposes
+`watch-audio --source assets/audio --output build/audio [--debounce-ms 250]`.
+It publishes an initial package and then polls the bounded audio source set
+every two seconds. Changes are compared by URI, encoded length and FNV-1a
+fingerprint; after the debounce interval, a successful cook is published under
+a new immutable `generation-NNNNNNNN` directory. Failed scans retain the last
+valid snapshot, and failed builds are retried without replacing earlier
+packages. The output root must be outside the watched source directory. This
+standalone watcher does not automatically mount packages into a running
+RuntimeSimulation or remove old generations; hosts own package selection and
+retention. Fingerprints detect accidental edits and are not cryptographic.
+
+During graphical Play mode, a dedicated audio worker watches `assets/audio`
+with a 250 ms debounce, cooks stable snapshots into process- and worker-unique
+immutable directories under `build/editor-audio-packages`, verifies the cooked
+manifest and source fingerprints, and sends only the published path and
+generation to the UI thread. The UI thread opens the default audio device and
+mounts the package through the runtime's decode-before-replace path. If device
+creation or mounting fails, the verified candidate path is retained and
+retried; the previously mounted audio system remains active. If the source
+directory does not exist at Play start, the editor checks for its creation
+periodically. The worker is stopped with Play mode. After a successful
+mount, the editor prunes older completed generations under its dedicated output
+directory, retaining the three most recently modified generations plus any
+currently mounted or pending-retry package. In-progress directories without a
+manifest, unrelated directories, and external package paths are not removed.
+The Latest action scans the dedicated output directory, ignores incomplete
+folders, verifies the newest complete manifest/source set, and mounts it through
+the same decode-before-replace path; a malformed newest generation is reported
+rather than silently falling back. Manual mounting of an external cooked package
+is still supported.
+
+## Audio authoring components
+
+The graphical editor registers the scene AudioListener and AudioEmitter
+components and exposes them in the entity inspector. Listener activation and
+emitter clip URI, gain, pitch, looping, spatial mode, and attenuation distances
+are validated by the scene component contract. Inspector changes are captured
+by bounded scene history and support undo/redo.
+
+These controls author scene data. RuntimeSimulation synchronizes emitters
+against hierarchy-composed transforms, applies distance attenuation and stereo
+panning, and selects the active listener deterministically. The runtime can
+discover and load bounded WAV, MP3, FLAC, and OGG assets from a package
+directory through RuntimeAudioPackage. During graphical Play mode, the editor
+automatically watches `assets/audio`, cooks and verifies immutable generations,
+and mounts them through the runtime's decode-before-replace path. Failed device
+creation or package mounting retains the candidate for retry without replacing
+the currently active audio system. After a successful mount, old completed
+generations are pruned while retaining the three newest plus active and pending
+packages. Manual mounting of an external cooked package remains available.
+The audio device and PCM playback contracts are documented in
+crates/z-ideal-audio/README.md.
+
+
+## Transform-gizmo operation foundation
+
+The editor library exposes `translate_entity` and `TransformGizmoSpace`
+for hierarchy-aware translation-gizmo interactions. Local-space deltas are
+rotated by the entity's local rotation. World-space deltas are applied to the
+entity's world position and converted back through the inverse parent world
+matrix. Singular or non-finite parent transforms are rejected before mutation.
+The operation preserves rotation and scale and rejects stale entities, missing
+Transform components, and non-finite deltas.
+
+The operations are deliberately separate from egui pointer handling and scene
+history. The graphical editor provides Move, Rotate, and Scale modes: world-axis
+translation uses perspective-scaled pointer movement, world-axis rotation uses
+sampled projected rotation rings and nearest-curve tangent dragging, and
+local-axis scale uses exponential drag scaling. Rotation ring hit testing
+selects the closest axis curve within a bounded pointer tolerance. The scale
+handles are projected through the hierarchy-composed entity world orientation,
+excluding parent scale. One `SceneSnapshot` is committed when each drag ends,
+avoiding one undo entry per pointer movement. Move and Rotate support both
+World and Local spaces; Scale is local-axis aligned. Vulkan viewport pixel
+presentation remains outstanding.
+
+
+## Rotation and scale authoring
+
+The transform-gizmo operation module also exposes `rotate_entity`,
+`scale_entity`, and `entity_world_rotation`. Rotation supports local and world
+coordinate frames; world rotation composes ancestor local rotations in hierarchy
+order and deliberately does not interpret non-uniform scale as orientation.
+Scale applies finite component-wise factors in local axes, including negative
+factors for mirroring. `entity_world_rotation` provides the corresponding
+hierarchy-composed orientation for projecting local scale handles. All operations
+preserve the other transform fields and validate before mutation.
+
+The Transform inspector exposes XYZ Euler rotation in degrees alongside
+translation and scale. Euler values are a human-editable representation only;
+the scene continues to store a normalized quaternion. As with other inspector
+edits, a successful edit is recorded in scene history.

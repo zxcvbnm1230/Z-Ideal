@@ -1507,6 +1507,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "maudio"
+version = "0.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4891623bbd5f2eb701961d6760b7abd634b5d68e5dbb2cda44df679872341428"
+dependencies = [
+ "maudio-sys",
+]
+
+[[package]]
+name = "maudio-sys"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2030fedc90b53e3eeeb8e62ee51a4f4105ced3c43f7be011df17919776e2b713"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "maybe-dangling"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3670,6 +3688,11 @@ dependencies = [
 [[package]]
 name = "z-ideal-audio"
 version = "0.1.0"
+dependencies = [
+ "maudio",
+ "thiserror 2.0.21",
+ "z-ideal-assets",
+]
 
 [[package]]
 name = "z-ideal-core"
@@ -3690,6 +3713,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "z-ideal-assets",
+ "z-ideal-audio",
  "z-ideal-math",
  "z-ideal-runtime",
  "z-ideal-scene",
@@ -3704,9 +3728,11 @@ dependencies = [
  "serde_json",
  "tracing",
  "z-ideal-assets",
+ "z-ideal-audio",
  "z-ideal-core",
  "z-ideal-editor",
  "z-ideal-math",
+ "z-ideal-renderer",
  "z-ideal-runtime",
  "z-ideal-scene",
  "z-ideal-scripting",
@@ -3764,6 +3790,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "z-ideal-assets",
+ "z-ideal-audio",
  "z-ideal-math",
  "z-ideal-physics",
  "z-ideal-renderer",

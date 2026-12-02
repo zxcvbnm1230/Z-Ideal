@@ -97,13 +97,13 @@ pub fn encode_path_environment_random_samples(
 
 /// Reusable Vulkan compute pipeline for environment importance sampling.
 pub struct VulkanPathEnvironmentSampler<'pipeline, 'layouts, 'device> {
-    layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+    layout: &'pipeline VulkanPipelineLayout,
     pipeline: VulkanComputePipeline<'pipeline, 'layouts, 'device>,
 }
 impl<'pipeline, 'layouts, 'device> VulkanPathEnvironmentSampler<'pipeline, 'layouts, 'device> {
     /// Creates the compute pipeline for four storage-buffer bindings.
     pub fn new(
-        layout: &'pipeline VulkanPipelineLayout<'layouts, 'device>,
+        layout: &'pipeline VulkanPipelineLayout,
         shader: &'pipeline VulkanShaderModule<'device>,
     ) -> Result<Self, PathEnvironmentSampleError> {
         Ok(Self {

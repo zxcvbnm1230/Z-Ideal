@@ -5,6 +5,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Current serialized asset-metadata schema.
 pub const ASSET_METADATA_SCHEMA_VERSION: u32 = 1;
+/// Current serialized asset-catalog document schema.
+pub const ASSET_CATALOG_SCHEMA_VERSION: u32 = 1;
+/// Maximum serialized catalog size accepted by the reader and writer.
+pub const MAX_ASSET_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssetCatalogDocument {
+    schema_version: u32,
+    entries: Vec<AssetMetadata>,
+}
 
 /// Versioned metadata for one imported or source asset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +78,7 @@ impl AssetMetadata {
 }
 
 /// Registry of known assets and their direct dependencies.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AssetCatalog {
     entries: BTreeMap<AssetId, AssetMetadata>,
 }
@@ -97,6 +108,79 @@ impl AssetCatalog {
         }
         Ok(())
     }
+    /// Inserts metadata or replaces the existing record with the same stable identity.
+    ///
+    /// Replacement is transactional: if the updated dependency graph is cyclic,
+    /// the previous record is restored. A different URI or kind with the same ID
+    /// remains an identity-collision error.
+    pub fn upsert(&mut self, metadata: AssetMetadata) -> Result<(), AssetCatalogError> {
+        metadata.validate()?;
+        let id = metadata.id;
+        if self
+            .entries
+            .get(&id)
+            .is_some_and(|existing| existing.uri != metadata.uri || existing.kind != metadata.kind)
+        {
+            return Err(AssetCatalogError::IdentityCollision(id));
+        }
+        let previous = self.entries.insert(id, metadata);
+        if let Err(error) = self.validate_acyclic() {
+            if let Some(previous) = previous {
+                self.entries.insert(id, previous);
+            } else {
+                self.entries.remove(&id);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Serializes the catalog as a deterministic, versioned JSON document.
+    pub fn to_json(&self) -> Result<Vec<u8>, AssetCatalogError> {
+        let document = AssetCatalogDocument {
+            schema_version: ASSET_CATALOG_SCHEMA_VERSION,
+            entries: self.entries.values().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&document)
+            .map_err(|error| AssetCatalogError::Serialization(error.to_string()))?;
+        if bytes.len() > MAX_ASSET_CATALOG_BYTES {
+            return Err(AssetCatalogError::DocumentTooLarge {
+                actual: bytes.len(),
+                limit: MAX_ASSET_CATALOG_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Parses and validates a bounded, versioned catalog document.
+    ///
+    /// Entries are loaded transactionally: malformed metadata, duplicate
+    /// identities with conflicting records, or dependency cycles reject the
+    /// entire document rather than returning a partial catalog.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, AssetCatalogError> {
+        if bytes.len() > MAX_ASSET_CATALOG_BYTES {
+            return Err(AssetCatalogError::DocumentTooLarge {
+                actual: bytes.len(),
+                limit: MAX_ASSET_CATALOG_BYTES,
+            });
+        }
+        let document: AssetCatalogDocument = serde_json::from_slice(bytes)
+            .map_err(|error| AssetCatalogError::Serialization(error.to_string()))?;
+        if document.schema_version != ASSET_CATALOG_SCHEMA_VERSION {
+            return Err(AssetCatalogError::UnsupportedCatalogVersion(
+                document.schema_version,
+            ));
+        }
+        let mut catalog = Self::new();
+        for metadata in document.entries {
+            if catalog.entries.contains_key(&metadata.id) {
+                return Err(AssetCatalogError::DuplicateEntry(metadata.id));
+            }
+            catalog.register(metadata)?;
+        }
+        Ok(catalog)
+    }
+
     /// Looks up metadata by stable ID.
     #[must_use]
     pub fn get(&self, id: AssetId) -> Option<&AssetMetadata> {
@@ -162,6 +246,15 @@ impl AssetCatalog {
 /// Asset catalog validation failures.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssetCatalogError {
+    /// Serialized catalog document schema is unsupported.
+    #[error("unsupported asset catalog schema version {0}")]
+    UnsupportedCatalogVersion(u32),
+    /// Serialized catalog is malformed or cannot be encoded.
+    #[error("asset catalog serialization failed: {0}")]
+    Serialization(String),
+    /// Serialized catalog exceeds the configured size limit.
+    #[error("asset catalog is {actual} bytes; maximum is {limit} bytes")]
+    DocumentTooLarge { actual: usize, limit: usize },
     /// Serialized metadata schema is unsupported.
     #[error("unsupported asset metadata schema version {0}")]
     UnsupportedMetadataVersion(u32),
@@ -177,6 +270,9 @@ pub enum AssetCatalogError {
     /// Same identity was registered with different metadata.
     #[error("asset metadata conflicts with existing entry: {0:?}")]
     ConflictingMetadata(AssetId),
+    /// Serialized catalog contains the same stable identity more than once.
+    #[error("asset catalog contains a duplicate entry: {0:?}")]
+    DuplicateEntry(AssetId),
     /// A referenced dependency has not been registered.
     #[error("asset {asset:?} references missing dependency {dependency:?}")]
     MissingDependency { asset: AssetId, dependency: AssetId },
@@ -227,6 +323,80 @@ mod tests {
         ));
         assert_eq!(catalog.entries().count(), 1);
     }
+    #[test]
+    fn catalog_json_round_trips_deterministically_and_rejects_invalid_documents() {
+        let mut catalog = AssetCatalog::new();
+        catalog
+            .register(metadata("audio/theme.wav", BTreeSet::new()))
+            .expect("register metadata");
+        catalog
+            .register(metadata("textures/albedo.png", BTreeSet::new()))
+            .expect("register second metadata");
+
+        let bytes = catalog.to_json().expect("serialize catalog");
+        assert_eq!(
+            bytes,
+            catalog.to_json().expect("serialize deterministically")
+        );
+        let restored = AssetCatalog::from_json(&bytes).expect("restore catalog");
+        assert_eq!(
+            restored.entries().cloned().collect::<Vec<_>>(),
+            catalog.entries().cloned().collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            AssetCatalog::from_json(br#"{"schema_version":99,"entries":[]}"#),
+            Err(AssetCatalogError::UnsupportedCatalogVersion(99))
+        ));
+        let serialized = String::from_utf8(bytes.clone()).expect("catalog JSON is UTF-8");
+        let entries_start = serialized.find("\"entries\": [").expect("entries array");
+        let entry_start =
+            serialized[entries_start..].find('{').expect("first entry") + entries_start;
+        let entry_end = serialized[entry_start..].find('}').expect("entry end") + entry_start + 1;
+        let entries_end = serialized.rfind(']').expect("entries array end");
+        let duplicate = format!(
+            "{}, {}{}",
+            &serialized[..entries_end],
+            &serialized[entry_start..entry_end],
+            &serialized[entries_end..]
+        );
+        assert!(matches!(
+            AssetCatalog::from_json(duplicate.as_bytes()),
+            Err(AssetCatalogError::DuplicateEntry(_))
+        ));
+        assert!(matches!(
+            AssetCatalog::from_json(&vec![b' '; MAX_ASSET_CATALOG_BYTES + 1]),
+            Err(AssetCatalogError::DocumentTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn catalog_upsert_refreshes_content_metadata_transactionally() {
+        let original = metadata("audio/theme.wav", BTreeSet::new());
+        let mut catalog = AssetCatalog::new();
+        catalog
+            .register(original.clone())
+            .expect("register initial metadata");
+
+        let mut refreshed = original.clone();
+        refreshed.content_hash = 99;
+        catalog
+            .upsert(refreshed.clone())
+            .expect("replace changed fingerprint");
+        assert_eq!(catalog.get(original.id), Some(&refreshed));
+
+        let a = metadata("a", BTreeSet::new());
+        let b = metadata("b", BTreeSet::from([a.id]));
+        catalog.register(a.clone()).expect("register a");
+        catalog.register(b.clone()).expect("register b");
+        let mut cyclic_a = a.clone();
+        cyclic_a.dependencies.insert(b.id);
+        assert!(matches!(
+            catalog.upsert(cyclic_a),
+            Err(AssetCatalogError::DependencyCycle(_))
+        ));
+        assert_eq!(catalog.get(a.id), Some(&a));
+    }
+
     #[test]
     fn metadata_round_trips_and_rejects_unknown_fields() {
         let metadata = metadata("models/a.glb", BTreeSet::new());

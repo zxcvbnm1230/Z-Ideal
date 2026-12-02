@@ -1,6 +1,8 @@
 //! Packaged game startup, scene loading, script ownership, and runtime loop; no editor dependency.
 #![forbid(unsafe_code)]
 
+mod audio;
+mod audio_package;
 mod camera_rays;
 mod first_bounce;
 mod first_bounce_gpu;
@@ -29,6 +31,7 @@ mod path_trace_execution;
 mod path_trace_parameters;
 mod path_trace_plan;
 mod path_trace_scene_resources;
+mod pbr_renderer;
 mod progressive_radiance_gpu;
 mod ray_query;
 mod render_scene;
@@ -42,6 +45,11 @@ mod simulation;
 mod ssao;
 mod vulkan_scene;
 mod window_scene;
+
+pub use pbr_renderer::{
+    PbrEnvironment, render_offscreen_frame as render_pbr_offscreen_frame,
+    render_window_frame as render_pbr_window_frame,
+};
 
 pub use z_ideal_physics::{
     FixedStepAccumulator, FixedStepConfig, FixedStepConfigError, FixedStepError, FixedStepPlan,
@@ -68,6 +76,11 @@ pub use simulation::{
     RuntimeSimulationError,
 };
 
+pub use audio::{RuntimeAudioDiagnostic, RuntimeAudioSystem};
+pub use audio_package::{
+    MAX_AUDIO_PACKAGE_ASSETS, MAX_AUDIO_PACKAGE_DEPTH, MAX_AUDIO_PACKAGE_ENTRIES,
+    RuntimeAudioPackage, RuntimeAudioPackageError,
+};
 pub use camera_rays::{CameraRayGenerationError, generate_perspective_camera_rays};
 pub use first_bounce::{
     FirstBounceError, PathDirectionalLight, PathMaterial, evaluate_first_bounce,
@@ -85,7 +98,9 @@ pub use gltf_material::{
     GltfMaterialTextureViews, GltfMaterialUniform, GltfPbrEnvironmentResources, GltfPbrLocalLight,
     GltfPbrLocalLightKind, GltfPbrSceneUniform, MAX_GLTF_PBR_LOCAL_LIGHTS,
     apply_gltf_material_pipeline_state, write_gltf_material_descriptors,
-    write_gltf_material_descriptors_with_uniform, write_gltf_pbr_scene_descriptor,
+    write_gltf_material_descriptors_owned, write_gltf_material_descriptors_with_uniform,
+    write_gltf_material_descriptors_with_uniform_owned, write_gltf_pbr_scene_descriptor,
+    write_gltf_pbr_scene_descriptor_owned,
 };
 pub use gltf_pbr::{GLTF_PBR_FRAGMENT_SHADER, GLTF_PBR_VERTEX_SHADER, compile_gltf_pbr_shaders};
 pub use gltf_scene::{
@@ -227,7 +242,9 @@ pub use vulkan_scene::{
 };
 pub use window_scene::{
     VulkanSceneFrame, VulkanSceneFrameError, gltf_pbr_window_pipeline_config,
-    render_vulkan_material_texture_upload_frame, render_vulkan_scene_frame,
+    render_vulkan_material_texture_upload_frame,
+    render_vulkan_material_texture_upload_offscreen_frame, render_vulkan_scene_frame,
+    render_vulkan_scene_offscreen_frame,
 };
 
 /// Returns the crate's stable package name for diagnostics and tooling.

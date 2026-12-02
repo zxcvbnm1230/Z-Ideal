@@ -27,13 +27,11 @@ use z_ideal_renderer::{
     SwapchainConfig, VulkanConfig, VulkanDevice, VulkanWindowRenderer, WindowFrameResult,
 };
 use z_ideal_runtime::{
-    GltfMaterialTextureCache, GltfMaterialTextureSet, RenderSceneSnapshot, RuntimeScriptPackage,
-    RuntimeSimulation, RuntimeSimulationConfig, VulkanSceneMeshes, extract_render_scene,
-    render_vulkan_material_texture_upload_frame,
+    GltfMaterialTextureCache, GltfMaterialTextureSet, PbrEnvironment, RenderSceneSnapshot,
+    RuntimeScriptPackage, RuntimeSimulation, RuntimeSimulationConfig, VulkanSceneMeshes,
+    extract_render_scene, render_pbr_window_frame, render_vulkan_material_texture_upload_frame,
 };
 use z_ideal_scene::Entity;
-
-mod pbr;
 
 const MAX_RUNTIME_SCENE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RUNTIME_SCENE_ASSETS: usize = 256;
@@ -256,7 +254,7 @@ struct GameRuntime {
     minimized: bool,
     asset_cache: AssetCache<GltfImport>,
     scene_meshes: Option<VulkanSceneMeshes>,
-    pbr_environment: Option<pbr::PbrEnvironment>,
+    pbr_environment: Option<PbrEnvironment>,
     material_texture_cache: GltfMaterialTextureCache,
     material_texture_sets: BTreeMap<(AssetUri, usize), GltfMaterialTextureSet<'static>>,
     material_textures_uploaded: bool,
@@ -449,7 +447,7 @@ impl PlatformApplication for GameRuntime {
             }
             if self.render_camera.is_some() {
                 self.pbr_environment = Some(
-                    pbr::PbrEnvironment::new(renderer.device_owner())
+                    PbrEnvironment::new(renderer.device_owner())
                         .map_err(PlatformError::Application)?,
                 );
             }
@@ -504,7 +502,7 @@ impl PlatformApplication for GameRuntime {
                                         .to_owned(),
                                 )
                             })?;
-                            pbr::render(
+                            render_pbr_window_frame(
                                 self.simulation.world(),
                                 camera,
                                 meshes,

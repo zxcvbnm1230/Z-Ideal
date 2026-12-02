@@ -13,7 +13,7 @@ use z_ideal_physics::{
     FixedStepAccumulator, FixedStepConfig, FixedStepError, PhysicsScene, PhysicsSceneError,
     PhysicsSceneEvent, PhysicsWorldConfig,
 };
-use z_ideal_scene::{Collider, Entity, RigidBody, World, WorldError};
+use z_ideal_scene::{AudioEmitter, AudioListener, Collider, Entity, RigidBody, World, WorldError};
 use z_ideal_scripting::{
     ScriptConfig, ScriptDiagnostic, ScriptError, ScriptHost, ScriptHostError, ScriptId,
     ScriptInstance, ScriptRegistryError,
@@ -77,6 +77,8 @@ pub enum RuntimeSimulationError {
     ScriptLoad(#[from] ScriptError),
     #[error(transparent)]
     ScriptPackage(#[from] super::RuntimeScriptPackageError),
+    #[error(transparent)]
+    AudioPackage(#[from] super::RuntimeAudioPackageError),
     #[error("entity {entity:?} references script {uri}, but no script package is mounted")]
     MissingScriptPackage {
         /// Entity with the script reference.
@@ -98,6 +100,8 @@ pub struct RuntimeFrameReport {
     pub physics_events: Vec<PhysicsSceneEvent>,
     /// Script errors and warnings produced during callback dispatch.
     pub script_diagnostics: Vec<ScriptDiagnostic>,
+    /// Non-fatal audio emitter synchronization issues for this frame.
+    pub audio_diagnostics: Vec<String>,
 }
 
 pub struct RuntimeSimulation {
@@ -107,6 +111,7 @@ pub struct RuntimeSimulation {
     fixed_steps: FixedStepAccumulator,
     script_package: Option<super::RuntimeScriptPackage>,
     package_attachments: HashMap<(Entity, AssetUri), ScriptId>,
+    audio: Option<super::RuntimeAudioSystem>,
 }
 
 impl RuntimeSimulation {
@@ -125,6 +130,8 @@ impl RuntimeSimulation {
         world.register_component::<RigidBody>()?;
         world.register_component::<Collider>()?;
         world.register_component::<ScriptSet>()?;
+        world.register_component::<AudioEmitter>()?;
+        world.register_component::<AudioListener>()?;
         let physics = PhysicsScene::new(config.physics)
             .map_err(RuntimeSimulationError::PhysicsInitialization)?;
         Ok(Self {
@@ -134,6 +141,7 @@ impl RuntimeSimulation {
             fixed_steps: FixedStepAccumulator::new(config.fixed_step),
             script_package: None,
             package_attachments: HashMap::new(),
+            audio: None,
         })
     }
 
@@ -153,6 +161,83 @@ impl RuntimeSimulation {
 
     pub fn scripts_mut(&mut self) -> &mut ScriptHost {
         &mut self.scripts
+    }
+
+    /// Installs an explicitly initialized audio engine for scene emitters.
+    pub fn set_audio_engine(
+        &mut self,
+        engine: z_ideal_audio::AudioEngine,
+    ) -> Result<(), z_ideal_audio::AudioError> {
+        if let Some(mut audio) = self.audio.take() {
+            audio.shutdown()?;
+        }
+        self.audio = Some(super::RuntimeAudioSystem::new(engine));
+        Ok(())
+    }
+
+    /// Verifies and prepares a cooked audio package before replacing playback.
+    ///
+    /// All package clips are decoded into a candidate audio system first. If
+    /// package verification or decoding fails, the currently installed audio
+    /// system remains active. The supplied engine is explicitly initialized by
+    /// the caller, so this method never opens a device implicitly.
+    pub fn mount_audio_package(
+        &mut self,
+        package: &super::RuntimeAudioPackage,
+        engine: z_ideal_audio::AudioEngine,
+    ) -> Result<usize, RuntimeSimulationError> {
+        let mut candidate = super::RuntimeAudioSystem::new(engine);
+        candidate.load_package(package)?;
+        let asset_count = package.audio_uris().len();
+        if let Some(audio) = self.audio.as_mut() {
+            audio.shutdown().map_err(|source| {
+                RuntimeSimulationError::AudioPackage(super::RuntimeAudioPackageError::Audio(source))
+            })?;
+        }
+        self.audio = Some(candidate);
+        Ok(asset_count)
+    }
+
+    /// Loads encoded audio bytes into the installed runtime audio cache.
+    pub fn load_audio_clip(
+        &mut self,
+        uri: AssetUri,
+        encoded: &[u8],
+    ) -> Result<(), z_ideal_audio::AudioError> {
+        let audio = self
+            .audio
+            .as_mut()
+            .ok_or(z_ideal_audio::AudioError::DeviceNotRunning)?;
+        audio.load_clip(uri, encoded)
+    }
+
+    /// Loads a discovered, bounded audio asset from a runtime package.
+    pub fn load_audio_clip_from_package(
+        &mut self,
+        package: &super::RuntimeAudioPackage,
+        uri: &AssetUri,
+    ) -> Result<(), RuntimeSimulationError> {
+        let audio = self.audio.as_mut().ok_or_else(|| {
+            RuntimeSimulationError::AudioPackage(super::RuntimeAudioPackageError::Audio(
+                z_ideal_audio::AudioError::DeviceNotRunning,
+            ))
+        })?;
+        package.load_clip(audio, uri)?;
+        Ok(())
+    }
+
+    /// Synchronizes scene emitters after scripts or other systems edit the world.
+    pub fn sync_audio(&mut self) -> Vec<super::RuntimeAudioDiagnostic> {
+        self.audio
+            .as_mut()
+            .map_or_else(Vec::new, |audio| audio.sync(&self.world))
+    }
+
+    #[must_use]
+    pub fn audio_active_voice_count(&self) -> usize {
+        self.audio
+            .as_ref()
+            .map_or(0, super::RuntimeAudioSystem::active_voice_count)
     }
 
     #[must_use]
@@ -504,6 +589,11 @@ impl RuntimeSimulation {
                 completed_steps,
                 source,
             })?;
+        let audio_diagnostics = self
+            .sync_audio()
+            .into_iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect();
 
         Ok(RuntimeFrameReport {
             fixed_steps: completed_steps,
@@ -511,11 +601,15 @@ impl RuntimeSimulation {
             dropped_time: plan.dropped_time,
             physics_events,
             script_diagnostics: diagnostics,
+            audio_diagnostics,
         })
     }
 
     pub fn shutdown(&mut self) -> Vec<ScriptDiagnostic> {
         let diagnostics = self.scripts.shutdown_all(&mut self.world);
+        if let Some(audio) = self.audio.as_mut() {
+            let _ = audio.shutdown();
+        }
         log_script_diagnostics(&diagnostics);
         diagnostics
     }
@@ -720,6 +814,17 @@ mod tests {
                 },
             )
             .expect("insert glTF mesh reference");
+        source
+            .world_mut()
+            .insert(
+                entity,
+                AudioEmitter::new("audio/ambience.ogg").expect("valid emitter"),
+            )
+            .expect("insert audio emitter");
+        source
+            .world_mut()
+            .insert(entity, AudioListener::default())
+            .expect("insert audio listener");
 
         let document = source.world().to_scene_json().expect("serialize scene");
         let mut restored = RuntimeSimulation::new(RuntimeSimulationConfig::default())
@@ -749,6 +854,14 @@ mod tests {
                 .world()
                 .get::<PerspectiveCamera>(restored_entity)
                 .is_some()
+        );
+        assert_eq!(
+            restored.world().get::<AudioEmitter>(restored_entity),
+            Some(&AudioEmitter::new("audio/ambience.ogg").expect("valid emitter"))
+        );
+        assert_eq!(
+            restored.world().get::<AudioListener>(restored_entity),
+            Some(&AudioListener::default())
         );
     }
 
