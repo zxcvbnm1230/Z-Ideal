@@ -597,7 +597,6 @@ impl PlatformApplication for GameRuntime {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> Result<(), PlatformError> {
         if self.window.is_none() {
             let window = create_window(event_loop, &WindowConfig::default())?;
-            self.last_frame = Instant::now();
             let initial_size = window.inner_size();
             self.minimized = initial_size.width == 0 || initial_size.height == 0;
             tracing::info!(
@@ -657,6 +656,7 @@ impl PlatformApplication for GameRuntime {
             }
             self.renderer = Some(renderer);
             self.window = Some(window);
+            self.last_frame = Instant::now();
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(16),

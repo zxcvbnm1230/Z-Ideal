@@ -94,9 +94,11 @@ include private project assets or secrets in submitted logs.
 
 Use `z-ideal-runtime-app --package ./release/game --profile-frames` to enable
 bounded host-side frame profiling. The runtime reports one summary every 300
-frames and a final partial window on event-loop exit. Each summary includes
-p50, p95, maximum, and mean wall-clock elapsed time for the frame interval,
-simulation, render submission/presentation, and total frame work. These
+frames and a final partial window on event-loop exit. The frame clock starts
+after window and renderer initialization, so startup time is excluded from the
+first frame interval. Each summary includes p50, p95, maximum, and mean
+wall-clock elapsed time for the frame interval, simulation, render
+submission/presentation, and total frame work. These
 measurements can include time spent waiting for presentation; they do not
 measure process CPU consumption or GPU execution time. The flag can also be
 combined with the development `--scene`, `--scripts`, and `--audio` options,

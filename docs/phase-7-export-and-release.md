@@ -274,8 +274,10 @@ The runtime now logs version, OS, architecture, and build profile at startup.
 Trace-level frame instrumentation records host-side elapsed time for the frame
 interval, simulation, render submission/presentation, and total frame work. The
 opt-in `--profile-frames` mode summarizes these wall-clock measurements every
-300 frames and on event-loop exit; presentation waits may be included, and the
-measurements do not represent process CPU consumption or GPU execution time.
+300 frames and on event-loop exit. Its frame clock starts after window and
+renderer initialization, excluding startup time from the first frame interval.
+Presentation waits may be included, and the measurements do not represent
+process CPU consumption or GPU execution time.
 A panic hook records panic location and payload through tracing while
 preserving the platform's default panic output.
 
