@@ -97,9 +97,11 @@ inspection remain. The Assets panel supports filename search and type filters in
 addition to scene opening, glTF import, and audio registration. General CI and
 native-platform CI now pass across Ubuntu, Windows 2025, and macOS (Apple Silicon
 and Intel); native audio device lifecycle smoke tests pass on Windows and Intel
-macOS. Physical-device output checks remain manual.
+macOS. The editor's split inspector/viewport layout and empty-state guidance
+have been visually smoke-tested on KDE Wayland; loaded-glTF visual inspection and
+physical-device output checks remain manual.
 
-**Exit gate:** editor authoring and PBR viewport pixel tests and stable play/stop state restoration (passing); Windows/macOS native audio CI (passing); interactive GUI visual inspection and physical-device audio output checks (remaining).
+**Exit gate:** editor authoring and PBR viewport pixel tests and stable play/stop state restoration (passing); Windows/macOS native audio CI (passing); loaded-glTF visual inspection and physical-device audio output checks (remaining).
 
 ## Phase 7 — Export and release hardening
 - Asset cooking and runtime manifest.

@@ -5,8 +5,10 @@
 Phase 6 covers miniaudio device/resource lifecycle, spatial audio components,
 and the editor hierarchy, inspector, viewport, gizmos, asset browser, and play
 mode. Authoring/save/load/Play/Stop integration tests and PBR viewport pixel
-validation pass. Remaining acceptance checks are interactive GUI visual
-inspection and confirmation of audible output on a physical audio device.
+validation pass. The editor's split inspector/viewport layout and empty-viewport
+guidance have also been visually smoke-tested on the KDE Wayland desktop. The
+remaining acceptance checks are visual inspection with an imported glTF scene
+and confirmation of audible output on a physical audio device.
 
 ## Initial implementation
 
@@ -144,8 +146,10 @@ and live scene-instance reconciliation remain outstanding.
    Scenes, Models, and Audio filters. Filter behavior has regression coverage.
    The runtime PBR offscreen integration test exercises the same persistent
    PBR renderer and upload bridge used by the editor. An ignored editor-owner
-   Vulkan test also passed explicitly. Interactive GUI visual inspection and
-   asynchronous readback/pipelining remain follow-up work.
+   Vulkan test also passed explicitly. The desktop smoke inspection verified
+   the split inspector/viewport layout and non-overlapping empty-state guidance;
+   a loaded-glTF visual inspection and asynchronous readback/pipelining remain
+   follow-up work.
 
 ## Validation recorded so far
 
@@ -172,7 +176,14 @@ and live scene-instance reconciliation remain outstanding.
   serialization, transactional catalog upsert, and
   audio importer/build coverage (deterministic cook/load and
   tamper detection / no-overwrite behavior).
-- graphical editor app tests: 54 passed and one ignored Vulkan integration test
+- The graphical editor was launched on the KDE Wayland desktop at 1410x958.
+  Visual inspection confirmed that the inspector scrolls independently beside
+  a persistently visible viewport, runtime package controls are collapsible,
+  and empty-viewport guidance no longer overlaps the model-import prompt. The
+  repository project has no glTF asset under assets/, so a loaded-model visual
+  inspection remains outstanding; the corresponding imported-scene Vulkan
+  pixel tests pass separately.
+- graphical editor app tests: 56 passed and one ignored Vulkan integration test
   (explicitly run and passed on the local Vulkan ICD), including actual editor
   PBR viewport ownership/rendering, RGBA8-to-egui texture upload/update/resize
   validation, malformed viewport-buffer rejection, asset-browser type/search filtering, world/local and hierarchy-parented transform gizmo pointer drags, nearest rotation-ring curve hit testing, verified immutable audio generation publishing and rebuild detection, bounded audio-generation retention, direct project-scene opening with project-root rejection, audio asset scanning,

@@ -677,6 +677,10 @@ struct GizmoDrag {
     history: SceneSnapshot,
 }
 
+fn viewport_hint_anchor(rect: egui::Rect) -> egui::Pos2 {
+    rect.left_bottom() + egui::vec2(8.0, -8.0)
+}
+
 fn viewport_color_image(pixels: &ViewportPixels) -> Result<egui::ColorImage, String> {
     let width = usize::try_from(pixels.width)
         .map_err(|_| "viewport image width exceeds the host address space".to_owned())?;
@@ -1589,8 +1593,8 @@ impl EditorApp {
 
         if self.play_session.is_some() {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Stop Play to manipulate authoring transforms",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1599,8 +1603,8 @@ impl EditorApp {
         }
         let Some(entity) = self.selected_entity else {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Select an entity to show transform handles",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1614,8 +1618,8 @@ impl EditorApp {
         }
         let Some(_) = self.authoring_world.get::<Transform>(entity) else {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Selected entity has no Transform component",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1640,8 +1644,8 @@ impl EditorApp {
         let depth = -camera_position.z;
         if !world_position.is_finite() || !depth.is_finite() || depth <= camera.near_plane() {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Selected entity is behind or too close to the viewport camera",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1655,8 +1659,8 @@ impl EditorApp {
         let ndc = clip.truncate() / clip.w;
         if !ndc.is_finite() || ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Selected entity is outside the viewport camera",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -4172,64 +4176,106 @@ impl eframe::App for EditorApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             self.draw_scene_controls(ui);
-            self.draw_scene_inspector(ui);
             ui.separator();
-            self.draw_viewport_panel(ui);
-            ui.separator();
-            ui.label(if self.play_session.is_some() {
-                "The simulation is running against an isolated scene snapshot."
-            } else {
-                "Edit mode. Press Play to create an isolated runtime scene."
+            ui.columns(2, |columns| {
+                egui::ScrollArea::vertical()
+                    .id_salt("editor_inspector_and_runtime_packages")
+                    .auto_shrink([false, false])
+                    .show(&mut columns[0], |ui| {
+                        self.draw_scene_inspector(ui);
+                        ui.separator();
+                        ui.collapsing("Runtime packages and scripts", |ui| {
+                            ui.label("Cooked Lua script package");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    self.play_session.is_some(),
+                                    egui::TextEdit::singleline(&mut self.script_package_path)
+                                        .hint_text("build/script-package-generation"),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Mount package"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mount_package();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Latest"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mount_latest_script_package();
+                                }
+                            });
+                            ui.weak("Package mounting verifies the manifest and script sources before replacing the active package.");
+                            ui.add_space(8.0);
+                            ui.label("Cooked audio package");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    self.play_session.is_some(),
+                                    egui::TextEdit::singleline(&mut self.audio_package_path)
+                                        .hint_text("build/audio/generation-00000001"),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Mount audio"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mount_audio_package();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Latest"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mount_latest_audio_package();
+                                }
+                            });
+                            ui.weak("During Play, assets/audio/ is watched and cooked into immutable build/editor-audio-packages generations. Verified generations are mounted automatically; manual mounting remains available for external packages.");
+                            ui.add_space(8.0);
+                            ui.label("Trusted Lua source file (direct attachment)");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    self.play_session.is_some(),
+                                    egui::TextEdit::singleline(&mut self.script_source_path)
+                                        .hint_text("player.lua"),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Attach script"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.attach_script_file();
+                                }
+                            });
+                            ui.weak("Only attach developer-controlled trusted scripts. They execute in-process; do not load downloaded or untrusted scripts.");
+                        });
+                        if let Some(status) = &self.status {
+                            ui.add_space(12.0);
+                            ui.label(status);
+                        }
+                    });
+
+                columns[1].vertical(|ui| {
+                    self.draw_viewport_panel(ui);
+                    ui.separator();
+                    ui.label(if self.play_session.is_some() {
+                        "The simulation is running against an isolated scene snapshot."
+                    } else {
+                        "Edit mode. Press Play to create an isolated runtime scene."
+                    });
+                });
             });
-            ui.add_space(12.0);
-            ui.label("Cooked Lua script package");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    self.play_session.is_some(),
-                    egui::TextEdit::singleline(&mut self.script_package_path)
-                        .hint_text("build/script-package-generation"),
-                );
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Mount package")).clicked() {
-                    self.mount_package();
-                }
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Latest")).clicked() {
-                    self.mount_latest_script_package();
-                }
-            });
-            ui.weak("Package mounting verifies the manifest and script sources before replacing the active package.");
-            ui.add_space(8.0);
-            ui.label("Cooked audio package");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    self.play_session.is_some(),
-                    egui::TextEdit::singleline(&mut self.audio_package_path)
-                        .hint_text("build/audio/generation-00000001"),
-                );
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Mount audio")).clicked() {
-                    self.mount_audio_package();
-                }
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Latest")).clicked() {
-                    self.mount_latest_audio_package();
-                }
-            });
-            ui.weak("During Play, assets/audio/ is watched and cooked into immutable build/editor-audio-packages generations. Verified generations are mounted automatically; manual mounting remains available for external packages.");
-            ui.add_space(8.0);
-            ui.label("Trusted Lua source file (direct attachment)");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    self.play_session.is_some(),
-                    egui::TextEdit::singleline(&mut self.script_source_path)
-                        .hint_text("player.lua"),
-                );
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Attach script")).clicked() {
-                    self.attach_script_file();
-                }
-            });
-            ui.weak("Only attach developer-controlled trusted scripts. They execute in-process; do not load downloaded or untrusted scripts.");
-            if let Some(status) = &self.status {
-                ui.add_space(12.0);
-                ui.label(status);
-            }
         });
 
         ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -4275,6 +4321,15 @@ mod tests {
             !output.shapes.is_empty(),
             "editor panels should produce UI shapes"
         );
+    }
+
+    #[test]
+    fn viewport_guidance_is_anchored_away_from_centered_empty_state() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(300.0, 200.0));
+        let anchor = super::viewport_hint_anchor(rect);
+
+        assert_eq!(anchor, egui::pos2(18.0, 212.0));
+        assert_ne!(anchor, rect.center());
     }
 
     #[test]
