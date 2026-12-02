@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 ash.workspace = true
 z-ideal-runtime = { path = "../../crates/z-ideal-runtime" }
+z-ideal-audio = { path = "../../crates/z-ideal-audio" }
 z-ideal-assets = { path = "../../crates/z-ideal-assets" }
 z-ideal-math = { path = "../../crates/z-ideal-math" }
 z-ideal-scene = { path = "../../crates/z-ideal-scene" }

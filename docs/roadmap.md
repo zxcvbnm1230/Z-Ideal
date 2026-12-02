@@ -66,7 +66,7 @@ macOS; this local validation run was performed on Linux/NVIDIA.
 
 ## Phase 6 — Audio and editor
 
-**In progress.** See [Phase 6 implementation notes](phase-6-audio-and-editor.md).
+**Complete and manually accepted.** See [Phase 6 implementation notes](phase-6-audio-and-editor.md).
 
 - miniaudio device and resource lifecycle.
 - Spatial audio components.
@@ -98,17 +98,20 @@ addition to scene opening, glTF import, and audio registration. General CI and
 native-platform CI now pass across Ubuntu, Windows 2025, and macOS (Apple Silicon
 and Intel); native audio device lifecycle smoke tests pass on Windows and Intel
 macOS. The editor's split inspector/viewport layout and empty-state guidance
-have been visually smoke-tested on KDE Wayland; loaded-glTF visual inspection and
-physical-device output checks remain manual.
+have been visually smoke-tested on KDE Wayland. The local one-second native tone
+was audibly confirmed by the user on 2026-12-01. The user confirmed the imported
+glTF model is visible in the editor viewport on 2026-12-02.
 
-**Exit gate:** editor authoring and PBR viewport pixel tests and stable play/stop state restoration (passing); Windows/macOS native audio CI (passing); loaded-glTF visual inspection and physical-device audio output checks (remaining).
+**Exit gate:** editor authoring and PBR viewport pixel tests, stable play/stop state restoration, Windows/macOS native audio CI, local physical-device audio output, and loaded-glTF viewport inspection all pass.
 
 ## Phase 7 — Export and release hardening
+
+**In progress.** See [Phase 7 implementation notes](phase-7-export-and-release.md).
 - Asset cooking and runtime manifest.
 - Editor-free runtime packaging.
-- Clean-room launch tests.
+- Clean-room launch tests, headless cross-platform package validation, and deterministic per-platform release ZIP archives.
 - Performance profiling, crash diagnostics, dependency/license review and release documentation.
 
-**Exit gate:** reproducible release artifacts and clean-environment tests on all supported platforms.
+**Exit gate:** reproducible release artifacts and clean-environment tests on all supported platforms, including verified distribution archives, native dependency closure, and required signing/notarization.
 
 A phase exits only when its tests, documentation, and platform requirements are met. See `docs/adr` for architectural decisions.

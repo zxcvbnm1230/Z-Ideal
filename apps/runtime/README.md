@@ -8,8 +8,11 @@ redraws at a bounded 16 ms cadence while active, and waits without spinning
 while minimized, and shuts down script attachments on event-loop exit.
 Platform and simulation errors are propagated to the process exit status.
 
-At startup, --scene loads a versioned ECS scene JSON document and --scripts
-opens and verifies a cooked Lua script package. Scene input is read with a
+At startup, --validate-package accepts a game package directory and verifies the full manifest inventory and target compatibility without creating a window, Vulkan device, or audio device; this is intended for package diagnostics and headless CI. --package accepts a game package directory. Before creating the native window or Vulkan device, the runtime loads and strictly validates game-manifest.json (schema version 2), rejects target OS/architecture mismatches before window creation, and verifies every inventoried file (including exact byte size and FNV-1a change-detection fingerprint), and resolves the manifest entry scene plus optional cooked Lua and audio packages beneath the canonical package root. Optional audio is verified and decoded before playback is mounted; a missing or unavailable audio device fails startup rather than silently disabling audio. A package cannot be combined with --scene, --scripts, or --audio. The existing development workflow accepts --scene, --scripts, and --audio independently. The manifest fingerprint is not cryptographic authentication. The `z-ideal-export` workspace command assembles packages from an explicit target runtime executable; run the packaged executable from the package root with `./bin/<runtime-filename> --package .` on Unix-like systems (use the corresponding executable path on other platforms).
+
+At startup, --scene loads a versioned ECS scene JSON document, --scripts
+opens and verifies a cooked Lua script package, and --audio opens and verifies
+a cooked audio package. Scene input is read with a
 64 MiB hard byte limit and must be valid UTF-8 before deserialization. The
 script package is mounted before scene entities are loaded, so ScriptSet
 attachments resolve during the first simulation frame. Built-in Transform,
@@ -79,3 +82,12 @@ it is not cryptographic authentication. The executable does not automatically
 mount an audio package; the host application must call the runtime API.
 
 The editor's Vulkan scene viewport is not integrated yet.
+
+
+## Release diagnostics
+
+The runtime writes its version, target operating system, architecture, and
+build profile at startup. Panics are recorded through tracing with source
+location and payload while retaining the platform's default panic output. For
+useful crash reports, capture stderr and rerun with `RUST_BACKTRACE=1`; do not
+include private project assets or secrets in submitted logs.

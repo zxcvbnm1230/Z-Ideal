@@ -14,6 +14,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  dependency-audit:
+    name: Dependency and license policy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  release-build:
+    name: Release binaries (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+          - platform: windows-x86_64
+            os: windows-latest
+          - platform: macos-arm64
+            os: macos-15
+          - platform: macos-x86_64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release executables
+        run: cargo build --locked --release -p z-ideal-editor-app -p z-ideal-runtime-app -p z-ideal-export
+      - name: Test release packaging tools
+        run: python -m unittest discover -s scripts -p 'test_*.py'
+      - name: Generate release artifact manifest
+        run: python scripts/phase7_release_manifest.py --target "${{ matrix.platform }}" --binary-dir target/release --output target/release/release-manifest.json
+      - name: Verify release artifact manifest
+        run: python scripts/phase7_release_manifest.py --verify --binary-dir target/release --manifest target/release/release-manifest.json
+      - name: Create platform release archive
+        run: python scripts/phase7_package_release.py --binary-dir target/release --manifest target/release/release-manifest.json --target "${{ matrix.platform }}" --output "target/release/z-ideal-${{ matrix.platform }}.zip"
+      - name: Verify platform release archive
+        run: python scripts/phase7_package_release.py --verify --binary-dir target/release --manifest target/release/release-manifest.json --target "${{ matrix.platform }}" --archive "target/release/z-ideal-${{ matrix.platform }}.zip"
+      - name: Validate relocated package without graphics
+        run: python scripts/phase7-cross-platform-package-smoke.py --binary-dir target/release
+      - name: Upload release executables and archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: z-ideal-release-${{ matrix.platform }}
+          path: |
+            target/release/z-ideal-editor-app*
+            target/release/z-ideal-runtime-app*
+            target/release/z-ideal-export*
+            target/release/release-manifest.json
+            target/release/z-ideal-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
   quality:
     name: Quality (${{ matrix.os }})
     strategy:

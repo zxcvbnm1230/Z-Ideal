@@ -81,3 +81,7 @@ jobs:
           echo "WAYLAND_DISPLAY=wayland-zideal" >> "$GITHUB_ENV"
       - name: Run Wayland swapchain presentation and depth-attachment validation
         run: cargo test -p z-ideal-renderer --all-features --test vulkan_swapchain -- --ignored --nocapture
+      - name: Build packaged runtime and exporter
+        run: cargo build -p z-ideal-runtime-app -p z-ideal-export
+      - name: Verify relocated package launches without its source project
+        run: scripts/phase7-clean-room-smoke.sh target/debug/z-ideal-export target/debug/z-ideal-runtime-app

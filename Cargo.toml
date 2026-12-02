@@ -15,6 +15,7 @@ members = [
     "crates/z-ideal-runtime",
     "apps/editor",
     "apps/runtime",
+    "apps/export",
 ]
 
 [workspace.package]

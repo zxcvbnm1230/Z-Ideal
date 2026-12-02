@@ -1,14 +1,14 @@
 # Phase 6 — Audio and editor
 
-**Status:** in progress.
+**Status:** complete and manually accepted.
 
 Phase 6 covers miniaudio device/resource lifecycle, spatial audio components,
 and the editor hierarchy, inspector, viewport, gizmos, asset browser, and play
 mode. Authoring/save/load/Play/Stop integration tests and PBR viewport pixel
 validation pass. The editor's split inspector/viewport layout and empty-viewport
 guidance have also been visually smoke-tested on the KDE Wayland desktop. The
-remaining acceptance checks are visual inspection with an imported glTF scene
-and confirmation of audible output on a physical audio device.
+user confirmed the imported glTF model is visible in the editor viewport on 2026-12-02; both manual acceptance checks are complete.
+The local physical-device audio check was confirmed by the user on 2026-12-01.
 
 ## Initial implementation
 
@@ -113,8 +113,9 @@ and live scene-instance reconciliation remain outstanding.
 1. Editor-side audio package workflow now supports automatic Play-mode rebuilding and mounting. The GUI worker watches `assets/audio`, debounces source changes, cooks to process- and worker-unique immutable package directories, verifies manifests and fingerprints, and sends generation paths to the UI thread. The UI opens the native device only when a verified generation is ready and mounts it through decode-before-replace semantics; failed device creation or mounting retains the candidate for retry while the previous audio system remains active. Manual mounting of external cooked packages remains available. After successful mounts, retention prunes older completed package directories while preserving the three newest, the active generation, and any pending retry.
 2. Transform-driven spatial audio is implemented with documented coordinate,
    distance, attenuation, pan, and listener-selection policies. Native Windows
-   2025 and Intel macOS 15 device-lifecycle validation now pass; physical-device
-   audibility still requires an interactive listening check.
+   2025 and Intel macOS 15 device-lifecycle validation now pass. The user
+   confirmed hearing the one-second native tone on the local physical audio
+   device on 2026-12-01, closing the physical audibility check for this host.
 3. Deterministic mixer tests and an ignored native-device smoke test are in
    place. General CI run 46793860268 and native-platform run 46793860077 passed
    on commit e25de5a. The native matrix includes Windows 2025 and macOS 15 Intel
@@ -157,7 +158,9 @@ and live scene-instance reconciliation remain outstanding.
   the workspace suite. The ignored native default-device smoke test was also
   explicitly run on the local PipeWire/ALSA output and passed (device open,
   voice start/stop, and shutdown; one-second test tone). This verifies the Linux
-  device lifecycle; physical audibility still requires a listener's confirmation.
+  device lifecycle; the user confirmed hearing the one-second native tone on
+  the local PipeWire/ALSA output on 2026-12-01, closing the physical-device
+  audibility check for this host.
   Windows 2025 and macOS 15 Intel native-device smoke tests also passed in run
   46793860077 on commit e25de5a.
 - runtime audio package discovery, symlink rejection, encoded-size limits,
@@ -180,9 +183,10 @@ and live scene-instance reconciliation remain outstanding.
   Visual inspection confirmed that the inspector scrolls independently beside
   a persistently visible viewport, runtime package controls are collapsible,
   and empty-viewport guidance no longer overlaps the model-import prompt. The
-  repository project has no glTF asset under assets/, so a loaded-model visual
-  inspection remains outstanding; the corresponding imported-scene Vulkan
-  pixel tests pass separately.
+  known-good glTF regression fixture is now available at
+  `assets/models/sample_scene.gltf` and is listed in the editor Assets panel. The
+  loaded-model visual inspection was confirmed by the user on 2026-12-02;
+  corresponding imported-scene Vulkan pixel tests pass separately.
 - graphical editor app tests: 56 passed and one ignored Vulkan integration test
   (explicitly run and passed on the local Vulkan ICD), including actual editor
   PBR viewport ownership/rendering, RGBA8-to-egui texture upload/update/resize
