@@ -39,8 +39,14 @@ jobs:
       - name: Run native audio crate tests
         if: runner.os != 'Linux'
         run: cargo test -p z-ideal-audio --all-features
-      - name: Validate native audio device lifecycle
-        if: runner.os != 'Linux'
-        run: cargo test -p z-ideal-audio tests::native_default_device_smoke_test -- --ignored --exact
+      - name: Capture Windows native audio module dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/phase7-windows-audio-module-smoke.ps1
+      - name: Capture macOS native audio dynamic dependencies
+        if: runner.os == 'macOS'
+        run: cargo test -p z-ideal-audio tests::native_default_device_smoke_test -- --ignored --exact --nocapture
+        env:
+          DYLD_PRINT_LIBRARIES: "1"
       - name: Run workspace tests
         run: cargo test --workspace --all-features
