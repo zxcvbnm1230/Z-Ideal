@@ -23,6 +23,22 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertIn(loader, release_readme(target))
         self.assertIn("xkbcommon", release_readme("linux-x86_64"))
 
+    def test_release_readme_documents_verified_native_runtime_baselines(self) -> None:
+        requirements = {
+            "linux-x86_64": ("glibc 2.39 or newer", "GLIBCXX_3.4.29"),
+            "windows-x86_64": (
+                "Microsoft Visual C++ 2015–2022 Redistributable (x64)",
+                "VCRUNTIME140_1.dll",
+            ),
+            "macos-arm64": ("macOS 11.0 or newer",),
+            "macos-x86_64": ("macOS 10.12 or newer",),
+        }
+        for target, expected in requirements.items():
+            with self.subTest(target=target):
+                readme = release_readme(target)
+                for requirement in expected:
+                    self.assertIn(requirement, readme)
+
     def _fixture(self, root: Path) -> tuple[Path, Path]:
         binary_dir = root / "release"
         binary_dir.mkdir()

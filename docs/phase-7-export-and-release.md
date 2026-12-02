@@ -564,6 +564,27 @@ Linux runtime dynamic-load trace — 2026-12-02:
   dynamic-load closure for audio, Windows, or macOS. Those remain open review
   items; no missing direct ELF dependencies were reported by `ldd`.
 
+Release executable compatibility baselines — 2026-12-02:
+- Inspected the actual four-target CI artifacts downloaded from run 46843794795
+  using `readelf`, `llvm-objdump`, and `llvm-objdump --macho --dylibs-used`.
+- Linux x86_64 editor/runtime require GLIBC_2.39 and GLIBCXX_3.4.29 at maximum;
+  the exporter requires no GLIBCXX symbol version newer than the C runtime.
+  The release bundle therefore requires glibc 2.39 or newer and a compatible
+  libstdc++ (GLIBCXX_3.4.29). This matches the Ubuntu 24.04 build baseline.
+- Windows x86_64 editor/runtime import MSVCP140.dll, VCRUNTIME140.dll, and
+  VCRUNTIME140_1.dll; the exporter imports VCRUNTIME140.dll. The package must
+  state the Microsoft Visual C++ 2015–2022 Redistributable (x64) prerequisite.
+  The api-ms-win-crt imports are provided by the supported Windows Universal
+  CRT; no redistributable DLLs are currently bundled.
+- macOS arm64 binaries declare a minimum OS of 11.0; macOS Intel x86_64 binaries
+  declare 10.12. Their direct linked dependencies are Apple system libraries
+  and frameworks only. These are executable load-command baselines, not the
+  effective minimum for an installed Vulkan loader/MoltenVK, nor GUI/GPU launch
+  tests on those operating-system versions.
+- The generated release README now lists these inspected target-specific
+  runtime baselines. They are checked by unit tests so a later package edit
+  cannot silently remove the documented prerequisites.
+
 
 Validation rerun for commit 2a23691 — 2026-12-02:
 - GitHub CI quality passed on Ubuntu 24.04, Windows, and macOS; formatting,
