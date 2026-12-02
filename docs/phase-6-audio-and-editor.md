@@ -156,7 +156,7 @@ and live scene-instance reconciliation remain outstanding.
 - audio crate decoder, shared-cache, Null-backend and mixer tests: 12 passed in
   the workspace suite. The ignored native default-device smoke test was also
   explicitly run on the local PipeWire/ALSA output and passed (device open,
-  voice start/stop, and shutdown; 150 ms test tone). This verifies the Linux
+  voice start/stop, and shutdown; one-second test tone). This verifies the Linux
   device lifecycle; physical audibility still requires a listener's confirmation.
   Windows 2025 and macOS 15 Intel native-device smoke tests also passed in run
   46793860077 on commit e25de5a.
