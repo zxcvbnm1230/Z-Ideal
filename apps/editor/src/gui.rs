@@ -4138,7 +4138,7 @@ fn scan_project_assets(project_root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 impl eframe::App for EditorApp {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let elapsed = now
             .checked_duration_since(self.last_frame)
@@ -4155,22 +4155,22 @@ impl eframe::App for EditorApp {
             }
         }
 
-        egui::TopBottomPanel::top("toolbar").show(context, |ui| self.draw_toolbar(ui));
-        egui::SidePanel::left("scene_hierarchy")
+        egui::Panel::top("toolbar").show(ui, |ui| self.draw_toolbar(ui));
+        egui::Panel::left("scene_hierarchy")
             .resizable(true)
-            .default_width(230.0)
-            .show(context, |ui| self.draw_hierarchy(ui));
-        egui::TopBottomPanel::bottom("diagnostics")
+            .default_size(230.0)
+            .show(ui, |ui| self.draw_hierarchy(ui));
+        egui::Panel::bottom("diagnostics")
             .resizable(true)
-            .default_height(250.0)
-            .show(context, |ui| self.draw_diagnostics(ui));
+            .default_size(250.0)
+            .show(ui, |ui| self.draw_diagnostics(ui));
 
-        egui::SidePanel::right("asset_browser")
+        egui::Panel::right("asset_browser")
             .resizable(true)
-            .default_width(320.0)
-            .show(context, |ui| self.draw_asset_browser(ui));
+            .default_size(320.0)
+            .show(ui, |ui| self.draw_asset_browser(ui));
 
-        egui::CentralPanel::default().show(context, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             self.draw_scene_controls(ui);
             self.draw_scene_inspector(ui);
             ui.separator();
@@ -4232,7 +4232,7 @@ impl eframe::App for EditorApp {
             }
         });
 
-        context.request_repaint_after(Duration::from_millis(16));
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
 }
 
@@ -4255,6 +4255,27 @@ mod tests {
     use z_ideal_math::Quat;
     use z_ideal_runtime::{extract_render_scene, instantiate_default_gltf_scene};
     use z_ideal_scene::World;
+
+    #[test]
+    fn editor_ui_runs_with_egui_035_root_ui_panels() {
+        let mut app = EditorApp::new().expect("initialize editor app");
+        let context = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let output = context.run_ui(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..RawInput::default()
+            },
+            |ui| eframe::App::ui(&mut app, ui, &mut frame),
+        );
+        assert!(
+            !output.shapes.is_empty(),
+            "editor panels should produce UI shapes"
+        );
+    }
 
     #[test]
     fn viewport_color_image_preserves_rgba8_pixel_order_and_alpha() {
@@ -4499,10 +4520,10 @@ mod tests {
         let intermediate = handle + drag_direction * 20.0;
         let end = handle + drag_direction * 40.0;
         let mut draw_frame = |events| {
-            let _ = context.run(input(events), |context| {
+            let _ = context.run_ui(input(events), |ui| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(context, |ui| app.draw_transform_gizmo(ui, &snapshot));
+                    .show(ui, |ui| app.draw_transform_gizmo(ui, &snapshot));
             });
         };
 
@@ -4766,10 +4787,10 @@ mod tests {
             ..RawInput::default()
         };
         let mut draw_frame = |events| {
-            let _ = context.run(input(events), |context| {
+            let _ = context.run_ui(input(events), |ui| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(context, |ui| app.draw_transform_gizmo(ui, &snapshot));
+                    .show(ui, |ui| app.draw_transform_gizmo(ui, &snapshot));
             });
         };
 

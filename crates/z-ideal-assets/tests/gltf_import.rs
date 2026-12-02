@@ -1,3 +1,4 @@
+use base64::Engine;
 use std::{
     fs,
     path::PathBuf,
@@ -476,7 +477,7 @@ fn enforces_external_image_file_byte_budget() {
     fs::write(&path, document).expect("write external image fixture");
     fs::write(
         fixture.0.join("image.png"),
-        base64::decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==")
+        base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==")
             .expect("decode PNG fixture"),
     )
     .expect("write external image");
