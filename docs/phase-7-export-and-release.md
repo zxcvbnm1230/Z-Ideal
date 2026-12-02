@@ -568,8 +568,8 @@ Validation rerun for commit 2a23691 — 2026-12-02:
   and uploaded its artifacts.
 - These results establish cross-platform compilation, archive integrity, and
   headless package startup. They do not establish GUI/Vulkan/audio launch on
-  Windows or macOS, complete recursive native dependency closure, reproducible
-  binary builds, or signing/notarization.
+  Windows or macOS, complete recursive native dependency closure, independent
+  clean-build reproducibility across platforms, or signing/notarization.
 
 Local frame-profiling validation — 2026-12-02:
 - A relocated release package was launched with `--profile-frames` on the
@@ -579,3 +579,19 @@ Local frame-profiling validation — 2026-12-02:
   presentation, and total frame-work p50/p95/maximum/mean values. This is a
   functional smoke check on one Linux GPU, not a representative performance
   baseline or GPU execution-time measurement.
+
+Validation rerun for commit 3bd6b09 — 2026-12-02:
+- GitHub CI, native-platform validation, and Vulkan offscreen validation all
+  passed. CI passed quality checks on Ubuntu, Windows, and macOS, and built,
+  packaged, and headlessly validated all four release targets.
+- A controlled Linux x86_64 repeat-build comparison used rustc 1.100.0,
+  `SOURCE_DATE_EPOCH` set to the commit timestamp, `CARGO_INCREMENTAL=0`,
+  `TZ=UTC`, `LC_ALL=C`, and `cargo build --locked --release`. Two consecutive
+  application builds using the same locked dependency outputs were byte-
+  identical for all three executables:
+  - Editor: `c97bc5a26f2835c61b42901ee0f9812dcbeac2a50c956551764b974aa166c09f`
+  - Runtime: `e7b30c22683ad392465a16c9752668d1788eb5ab6a4b49a5fbf4a94eaf5ef66d`
+  - Exporter: `471c21b4c5c692f165a16c97590e156bea8e55c671d8d69ca85b92602e2273ca`
+- This validates repeated application builds on one Linux host, not independent
+  clean dependency builds or cross-platform reproducibility. Those remain open
+  release gates.
