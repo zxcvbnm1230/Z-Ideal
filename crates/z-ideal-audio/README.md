@@ -45,8 +45,8 @@ itself is not promised.
 
 The regular audio tests use maudio's Null backend and run in CI. A separate
 ignored native-device smoke test opens the host's default output, plays a quiet
-440 Hz tone for approximately 150 ms, stops the voice, and shuts down the
-native device. Run it manually on a machine with an available output device:
+440 Hz tone for one second, stops the voice, and shuts down the native
+device. Run it manually on a machine with an available output device:
 
 ```sh
 cargo test -p z-ideal-audio tests::native_default_device_smoke_test -- --ignored --exact

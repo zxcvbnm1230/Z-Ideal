@@ -3739,6 +3739,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "z-ideal-export"
+version = "0.1.0"
+dependencies = [
+ "z-ideal-assets",
+]
+
+[[package]]
 name = "z-ideal-math"
 version = "0.1.0"
 dependencies = [
@@ -3806,6 +3813,7 @@ dependencies = [
  "tracing",
  "winit",
  "z-ideal-assets",
+ "z-ideal-audio",
  "z-ideal-core",
  "z-ideal-math",
  "z-ideal-platform",

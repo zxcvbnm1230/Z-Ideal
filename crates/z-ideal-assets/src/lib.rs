@@ -4,6 +4,7 @@ mod audio_build;
 mod cache;
 mod catalog;
 mod change_tracker;
+mod game_package;
 mod gltf_import;
 mod hdri;
 mod identity;
@@ -46,3 +47,11 @@ pub use script_build::{
 };
 /// Stable package identifier for diagnostics and tooling.
 pub const CRATE_NAME: &str = "z-ideal-assets";
+
+pub use game_package::{
+    GAME_PACKAGE_MANIFEST_FILE, GAME_PACKAGE_MANIFEST_VERSION, GamePackageBuild,
+    GamePackageBuildOptions, GamePackageBuilder, GamePackageError, GamePackageFile,
+    GamePackageManifest, MAX_GAME_PACKAGE_FILE_BYTES, MAX_GAME_PACKAGE_FILES,
+    MAX_GAME_PACKAGE_MANIFEST_BYTES, MAX_GAME_PACKAGE_TOTAL_BYTES,
+    collect_scene_asset_dependencies,
+};

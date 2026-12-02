@@ -11,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use z_ideal_assets::{AssetUri, AudioBuildPipeline, ScriptBuildPipeline};
+use z_ideal_assets::{
+    AssetUri, AudioBuildPipeline, GamePackageBuildOptions, GamePackageBuilder, ScriptBuildPipeline,
+};
 use z_ideal_editor::ScriptPackageBuildScheduler;
 
 mod gui;
@@ -36,6 +38,15 @@ enum Command {
         source: PathBuf,
         output: PathBuf,
         debounce: Duration,
+    },
+    ExportGame {
+        name: String,
+        project: PathBuf,
+        scene: String,
+        runtime: PathBuf,
+        scripts: Option<PathBuf>,
+        audio: Option<PathBuf>,
+        output: PathBuf,
     },
 }
 
@@ -107,6 +118,46 @@ fn main() -> ExitCode {
             output,
             debounce,
         }) => watch_audio(source, output, debounce),
+        Ok(Command::ExportGame {
+            name,
+            project,
+            scene,
+            runtime,
+            scripts,
+            audio,
+            output,
+        }) => {
+            let options = GamePackageBuildOptions {
+                game_name: name,
+                project_root: project,
+                entry_scene: scene,
+                runtime_executable: runtime,
+                target_os: std::env::consts::OS.to_owned(),
+                target_arch: std::env::consts::ARCH.to_owned(),
+                scripts_package: scripts,
+                audio_package: audio,
+                destination: output,
+            };
+            match GamePackageBuilder.build(&options) {
+                Ok(build) => {
+                    println!(
+                        "Exported {} file(s) to {}",
+                        build.manifest.files.len(),
+                        build.directory.display()
+                    );
+                    println!(
+                        "Run from the package directory with: ./{} --package .",
+                        build.executable
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    tracing::error!(%error, "game package export failed");
+                    eprintln!("game package export failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(Command::Launch) => {
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
@@ -300,6 +351,50 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command, St
     };
     match command.to_str() {
         Some("--help" | "-h" | "help") => Ok(Command::Help),
+        Some("export") => {
+            let mut name = None;
+            let mut project = None;
+            let mut scene = None;
+            let mut runtime = None;
+            let mut scripts = None;
+            let mut audio = None;
+            let mut output = None;
+            while let Some(option) = args.next() {
+                let flag = option
+                    .to_str()
+                    .ok_or_else(|| "export options must be valid UTF-8".to_owned())?;
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                let text_value = value
+                    .to_str()
+                    .ok_or_else(|| format!("value for {flag} must be valid UTF-8"))?;
+                let duplicate = match flag {
+                    "--name" => name.replace(text_value.to_owned()).is_some(),
+                    "--project" => project.replace(PathBuf::from(value)).is_some(),
+                    "--scene" => scene
+                        .replace(value.to_string_lossy().into_owned())
+                        .is_some(),
+                    "--runtime" => runtime.replace(PathBuf::from(value)).is_some(),
+                    "--scripts" => scripts.replace(PathBuf::from(value)).is_some(),
+                    "--audio" => audio.replace(PathBuf::from(value)).is_some(),
+                    "--output" => output.replace(PathBuf::from(value)).is_some(),
+                    _ => return Err(format!("unknown export option: {flag}")),
+                };
+                if duplicate {
+                    return Err(format!("duplicate export option: {flag}"));
+                }
+            }
+            Ok(Command::ExportGame {
+                name: name.ok_or_else(|| "missing required --name".to_owned())?,
+                project: project.ok_or_else(|| "missing required --project".to_owned())?,
+                scene: scene.ok_or_else(|| "missing required --scene".to_owned())?,
+                runtime: runtime.ok_or_else(|| "missing required --runtime".to_owned())?,
+                scripts,
+                audio,
+                output: output.ok_or_else(|| "missing required --output".to_owned())?,
+            })
+        }
         Some("cook-scripts" | "watch-scripts" | "cook-audio" | "watch-audio") => {
             let watching_scripts = command == "watch-scripts";
             let watching_audio = command == "watch-audio";
@@ -376,6 +471,7 @@ fn print_help() {
            z-ideal-editor-app --help\n\
            z-ideal-editor-app cook-scripts --source <directory> --output <new-directory>\n\
            z-ideal-editor-app cook-audio --source <directory> --output <new-directory>\n\
+           z-ideal-editor-app export --name <game-name> --project <directory> --scene <relative-scene> --runtime <runtime-executable> --output <new-directory> [--scripts <cooked-package>] [--audio <cooked-package>]\n\
            z-ideal-editor-app watch-scripts --source <directory> --output <package-root> [--debounce-ms <milliseconds>]\n\
            z-ideal-editor-app watch-audio --source <directory> --output <package-root> [--debounce-ms <milliseconds>]\n\
          \n\
@@ -383,6 +479,7 @@ fn print_help() {
            (no command) Launch the graphical editor.\n\
            cook-scripts  Discover, validate and cook Lua sources into a versioned package.\n\
            cook-audio    Discover, fingerprint and cook audio sources into a versioned package.\n\
+           export        Assemble and verify a standalone game package with the selected runtime executable.\n\
            watch-scripts Poll, debounce and publish verified immutable packages when Lua sources change.\n\
            watch-audio   Poll, debounce and publish immutable audio package generations when sources change.\n\
          \n\
@@ -412,6 +509,21 @@ mod tests {
         ));
         assert!(matches!(parse_command(args(&["-h"])), Ok(Command::Help)));
         assert!(matches!(parse_command(args(&["help"])), Ok(Command::Help)));
+    }
+
+    #[test]
+    fn parses_game_export_inputs_and_optional_packages() {
+        assert!(matches!(
+            parse_command(args(&["export", "--name", "Demo", "--project", "project", "--scene", "scenes/main.zscene", "--runtime", "runtime", "--output", "release/demo", "--scripts", "cooked/scripts", "--audio", "cooked/audio"])),
+            Ok(Command::ExportGame { name, project, scene, runtime, scripts, audio, output })
+                if name == "Demo" && project == Path::new("project")
+                    && scene == "scenes/main.zscene" && runtime == Path::new("runtime")
+                    && scripts.as_deref() == Some(Path::new("cooked/scripts"))
+                    && audio.as_deref() == Some(Path::new("cooked/audio"))
+                    && output == Path::new("release/demo")
+        ));
+        assert!(parse_command(args(&["export", "--name", "Demo"])).is_err());
+        assert!(parse_command(args(&["export", "--name", "A", "--name", "B"])).is_err());
     }
 
     #[test]

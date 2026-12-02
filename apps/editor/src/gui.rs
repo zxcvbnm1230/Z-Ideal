@@ -18,8 +18,9 @@ use std::{
 use eframe::egui;
 use z_ideal_assets::{
     AssetCache, AssetCatalog, AssetChange, AssetChangeKind, AssetChangeLimits, AssetChangeTracker,
-    AssetId, AssetKind, AssetUri, AudioImporter, GltfImport, GltfImporter, ImportedMaterial,
-    MAX_ASSET_CATALOG_BYTES, MAX_AUDIO_SOURCE_BYTES, MaterialAlphaMode,
+    AssetId, AssetKind, AssetUri, AudioImporter, GamePackageBuildOptions, GamePackageBuilder,
+    GltfImport, GltfImporter, ImportedMaterial, MAX_ASSET_CATALOG_BYTES, MAX_AUDIO_SOURCE_BYTES,
+    MaterialAlphaMode,
 };
 use z_ideal_audio::AudioEngine;
 use z_ideal_editor::{
@@ -677,6 +678,10 @@ struct GizmoDrag {
     history: SceneSnapshot,
 }
 
+fn viewport_hint_anchor(rect: egui::Rect) -> egui::Pos2 {
+    rect.left_bottom() + egui::vec2(8.0, -8.0)
+}
+
 fn viewport_color_image(pixels: &ViewportPixels) -> Result<egui::ColorImage, String> {
     let width = usize::try_from(pixels.width)
         .map_err(|_| "viewport image width exceeds the host address space".to_owned())?;
@@ -967,6 +972,11 @@ struct EditorApp {
     script_reference_input: String,
     audio_clip_input: String,
     audio_package_path: String,
+    export_game_name: String,
+    export_runtime_path: String,
+    export_output_path: String,
+    export_scripts_path: String,
+    export_audio_path: String,
     scene_path: String,
     current_scene_path: Option<PathBuf>,
     selected_entity: Option<Entity>,
@@ -1022,7 +1032,7 @@ impl EditorApp {
             .scan(&project_root, asset_uris(&project_root, &asset_entries)?)
             .map_err(|error| format!("could not initialize asset change snapshot: {error}"))?;
         Ok(Self {
-            project_root,
+            project_root: project_root.clone(),
             authoring_world,
             scene_history: SceneHistory::default(),
             play_session: None,
@@ -1039,6 +1049,15 @@ impl EditorApp {
             script_reference_input: String::new(),
             audio_clip_input: "audio/clip.wav".to_owned(),
             audio_package_path: "build/audio/generation-00000001".to_owned(),
+            export_game_name: project_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("My Game")
+                .to_owned(),
+            export_runtime_path: "target/release/z-ideal-runtime-app".to_owned(),
+            export_output_path: "build/releases/game".to_owned(),
+            export_scripts_path: String::new(),
+            export_audio_path: String::new(),
             scene_path: String::new(),
             current_scene_path: None,
             selected_entity: None,
@@ -1589,8 +1608,8 @@ impl EditorApp {
 
         if self.play_session.is_some() {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Stop Play to manipulate authoring transforms",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1599,8 +1618,8 @@ impl EditorApp {
         }
         let Some(entity) = self.selected_entity else {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Select an entity to show transform handles",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1614,8 +1633,8 @@ impl EditorApp {
         }
         let Some(_) = self.authoring_world.get::<Transform>(entity) else {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Selected entity has no Transform component",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1640,8 +1659,8 @@ impl EditorApp {
         let depth = -camera_position.z;
         if !world_position.is_finite() || !depth.is_finite() || depth <= camera.near_plane() {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Selected entity is behind or too close to the viewport camera",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1655,8 +1674,8 @@ impl EditorApp {
         let ndc = clip.truncate() / clip.w;
         if !ndc.is_finite() || ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 {
             painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+                viewport_hint_anchor(rect),
+                egui::Align2::LEFT_BOTTOM,
                 "Selected entity is outside the viewport camera",
                 egui::FontId::proportional(13.0),
                 egui::Color32::LIGHT_GRAY,
@@ -1987,6 +2006,85 @@ impl EditorApp {
                     format!("Rotate entity {} around {label}.", entity.index())
                 }));
             }
+        }
+    }
+
+    fn export_game_package(&mut self) {
+        if self.play_session.is_some() {
+            self.status = Some("Stop play mode before exporting a game package.".to_owned());
+            return;
+        }
+        let Some(scene_path) = self.current_scene_path.as_ref() else {
+            self.status = Some("Save or load a scene before exporting a game package.".to_owned());
+            return;
+        };
+        // Compare canonical paths: on macOS, for example, the temporary
+        // directory may be addressed through /var while canonicalize returns
+        // /private/var. A lexical prefix check incorrectly treats those paths
+        // as unrelated even though they refer to the same project.
+        let canonical_project_root = match self.project_root.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = Some(format!("Could not resolve the project directory: {error}"));
+                return;
+            }
+        };
+        let canonical_scene_path = match scene_path.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = Some(format!("Could not resolve the current scene: {error}"));
+                return;
+            }
+        };
+        let relative_scene = match canonical_scene_path.strip_prefix(&canonical_project_root) {
+            Ok(path) => path.to_string_lossy().replace('\\', "/"),
+            Err(_) => {
+                self.status =
+                    Some("The current scene is outside the project directory.".to_owned());
+                return;
+            }
+        };
+        let optional_path = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| {
+                let path = PathBuf::from(value);
+                if path.is_absolute() {
+                    path
+                } else {
+                    self.project_root.join(path)
+                }
+            })
+        };
+        let resolve_path = |value: &str| {
+            let path = PathBuf::from(value.trim());
+            if path.is_absolute() {
+                path
+            } else {
+                self.project_root.join(path)
+            }
+        };
+        let options = GamePackageBuildOptions {
+            game_name: self.export_game_name.trim().to_owned(),
+            project_root: canonical_project_root,
+            entry_scene: relative_scene,
+            runtime_executable: resolve_path(&self.export_runtime_path),
+            target_os: std::env::consts::OS.to_owned(),
+            target_arch: std::env::consts::ARCH.to_owned(),
+            scripts_package: optional_path(&self.export_scripts_path),
+            audio_package: optional_path(&self.export_audio_path),
+            destination: resolve_path(&self.export_output_path),
+        };
+        self.status = Some("Building and verifying standalone game package…".to_owned());
+        match GamePackageBuilder.build(&options) {
+            Ok(build) => {
+                self.status = Some(format!(
+                    "Exported {} file(s) to {}. Launch with ./{} --package .",
+                    build.manifest.files.len(),
+                    build.directory.display(),
+                    build.executable
+                ));
+            }
+            Err(error) => self.status = Some(format!("Game export failed: {error}")),
         }
     }
 
@@ -4172,64 +4270,123 @@ impl eframe::App for EditorApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             self.draw_scene_controls(ui);
-            self.draw_scene_inspector(ui);
             ui.separator();
-            self.draw_viewport_panel(ui);
-            ui.separator();
-            ui.label(if self.play_session.is_some() {
-                "The simulation is running against an isolated scene snapshot."
-            } else {
-                "Edit mode. Press Play to create an isolated runtime scene."
+            ui.columns(2, |columns| {
+                egui::ScrollArea::vertical()
+                    .id_salt("editor_inspector_and_runtime_packages")
+                    .auto_shrink([false, false])
+                    .show(&mut columns[0], |ui| {
+                        self.draw_scene_inspector(ui);
+                        ui.separator();
+                        ui.collapsing("Export standalone game", |ui| {
+                            ui.label("Game name");
+                            ui.text_edit_singleline(&mut self.export_game_name);
+                            ui.label("Target runtime executable (built for the target platform)");
+                            ui.text_edit_singleline(&mut self.export_runtime_path);
+                            ui.label("Output directory (must not already exist)");
+                            ui.text_edit_singleline(&mut self.export_output_path);
+                            ui.label("Optional cooked Lua package directory");
+                            ui.text_edit_singleline(&mut self.export_scripts_path);
+                            ui.label("Optional cooked audio package directory");
+                            ui.text_edit_singleline(&mut self.export_audio_path);
+                            ui.weak("Paths are project-relative unless absolute. Save the entry scene first. Optional packages must already be cooked.");
+                            if ui.add_enabled(self.play_session.is_none() && self.current_scene_path.is_some(), egui::Button::new("Build game package")).clicked() {
+                                self.export_game_package();
+                            }
+                        });
+                        ui.separator();
+                        ui.collapsing("Runtime packages and scripts", |ui| {
+                            ui.label("Cooked Lua script package");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    self.play_session.is_some(),
+                                    egui::TextEdit::singleline(&mut self.script_package_path)
+                                        .hint_text("build/script-package-generation"),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Mount package"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mount_package();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Latest"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mount_latest_script_package();
+                                }
+                            });
+                            ui.weak("Package mounting verifies the manifest and script sources before replacing the active package.");
+                            ui.add_space(8.0);
+                            ui.label("Cooked audio package");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    self.play_session.is_some(),
+                                    egui::TextEdit::singleline(&mut self.audio_package_path)
+                                        .hint_text("build/audio/generation-00000001"),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Mount audio"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mount_audio_package();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Latest"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mount_latest_audio_package();
+                                }
+                            });
+                            ui.weak("During Play, assets/audio/ is watched and cooked into immutable build/editor-audio-packages generations. Verified generations are mounted automatically; manual mounting remains available for external packages.");
+                            ui.add_space(8.0);
+                            ui.label("Trusted Lua source file (direct attachment)");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    self.play_session.is_some(),
+                                    egui::TextEdit::singleline(&mut self.script_source_path)
+                                        .hint_text("player.lua"),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        self.play_session.is_some(),
+                                        egui::Button::new("Attach script"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.attach_script_file();
+                                }
+                            });
+                            ui.weak("Only attach developer-controlled trusted scripts. They execute in-process; do not load downloaded or untrusted scripts.");
+                        });
+                        if let Some(status) = &self.status {
+                            ui.add_space(12.0);
+                            ui.label(status);
+                        }
+                    });
+
+                columns[1].vertical(|ui| {
+                    self.draw_viewport_panel(ui);
+                    ui.separator();
+                    ui.label(if self.play_session.is_some() {
+                        "The simulation is running against an isolated scene snapshot."
+                    } else {
+                        "Edit mode. Press Play to create an isolated runtime scene."
+                    });
+                });
             });
-            ui.add_space(12.0);
-            ui.label("Cooked Lua script package");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    self.play_session.is_some(),
-                    egui::TextEdit::singleline(&mut self.script_package_path)
-                        .hint_text("build/script-package-generation"),
-                );
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Mount package")).clicked() {
-                    self.mount_package();
-                }
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Latest")).clicked() {
-                    self.mount_latest_script_package();
-                }
-            });
-            ui.weak("Package mounting verifies the manifest and script sources before replacing the active package.");
-            ui.add_space(8.0);
-            ui.label("Cooked audio package");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    self.play_session.is_some(),
-                    egui::TextEdit::singleline(&mut self.audio_package_path)
-                        .hint_text("build/audio/generation-00000001"),
-                );
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Mount audio")).clicked() {
-                    self.mount_audio_package();
-                }
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Latest")).clicked() {
-                    self.mount_latest_audio_package();
-                }
-            });
-            ui.weak("During Play, assets/audio/ is watched and cooked into immutable build/editor-audio-packages generations. Verified generations are mounted automatically; manual mounting remains available for external packages.");
-            ui.add_space(8.0);
-            ui.label("Trusted Lua source file (direct attachment)");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    self.play_session.is_some(),
-                    egui::TextEdit::singleline(&mut self.script_source_path)
-                        .hint_text("player.lua"),
-                );
-                if ui.add_enabled(self.play_session.is_some(), egui::Button::new("Attach script")).clicked() {
-                    self.attach_script_file();
-                }
-            });
-            ui.weak("Only attach developer-controlled trusted scripts. They execute in-process; do not load downloaded or untrusted scripts.");
-            if let Some(status) = &self.status {
-                ui.add_space(12.0);
-                ui.label(status);
-            }
         });
 
         ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -4257,6 +4414,64 @@ mod tests {
     use z_ideal_scene::World;
 
     #[test]
+    fn graphical_export_builds_verified_package_from_saved_scene() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EXPORT_TEST: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "z-ideal-editor-export-{}-{}",
+            std::process::id(),
+            NEXT_EXPORT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let project_storage = root.join("project-storage");
+        std::fs::create_dir_all(project_storage.join("assets/scenes"))
+            .expect("create project scene folder");
+        #[cfg(unix)]
+        let project = {
+            let alias = root.join("project");
+            std::os::unix::fs::symlink(&project_storage, &alias)
+                .expect("create project-root symlink alias");
+            alias
+        };
+        #[cfg(windows)]
+        let project = project_storage.clone();
+        let runtime = root.join("z-ideal-runtime-app");
+        std::fs::write(&runtime, b"runtime test executable").expect("write runtime fixture");
+        let mut app = EditorApp::new().expect("initialize editor app");
+        app.project_root = project.clone();
+        app.scene_path = "assets/scenes/main.zscene".to_owned();
+        app.save_scene_file(true);
+        assert!(
+            app.current_scene_path.is_some(),
+            "scene save should establish the export entry scene"
+        );
+        app.export_game_name = "Editor Export Test".to_owned();
+        app.export_runtime_path = runtime.to_string_lossy().into_owned();
+        app.export_output_path = "build/releases/test-game".to_owned();
+
+        app.export_game_package();
+
+        let output = project.join("build/releases/test-game");
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.contains("Exported")),
+            "export status: {:?}",
+            app.status
+        );
+        let manifest = z_ideal_assets::GamePackageManifest::load(&output)
+            .expect("editor export should publish a verified game package");
+        assert_eq!(manifest.game_name, "Editor Export Test");
+        assert_eq!(manifest.entry_scene, "assets/scenes/main.zscene");
+        assert!(output.join("bin/z-ideal-runtime-app").is_file());
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.contains("Exported"))
+        );
+        std::fs::remove_dir_all(root).expect("remove export fixture");
+    }
+
+    #[test]
     fn editor_ui_runs_with_egui_035_root_ui_panels() {
         let mut app = EditorApp::new().expect("initialize editor app");
         let context = egui::Context::default();
@@ -4275,6 +4490,15 @@ mod tests {
             !output.shapes.is_empty(),
             "editor panels should produce UI shapes"
         );
+    }
+
+    #[test]
+    fn viewport_guidance_is_anchored_away_from_centered_empty_state() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(300.0, 200.0));
+        let anchor = super::viewport_hint_anchor(rect);
+
+        assert_eq!(anchor, egui::pos2(18.0, 212.0));
+        assert_ne!(anchor, rect.center());
     }
 
     #[test]

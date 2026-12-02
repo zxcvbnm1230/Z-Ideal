@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "schema_version": 1,
+      "id": 143093085557796363614542979346589439770,
+      "uri": "Kalonkada eshitadigan BASS MUSIC.mp3",
+      "kind": "audio",
+      "content_hash": 3749453877261317204,
+      "dependencies": [],
+      "importer": "z-ideal-audio-source/1"
+    },
+    {
+      "schema_version": 1,
+      "id": 225008589543392844857326558010213196066,
+      "uri": "bass.mp3",
+      "kind": "audio",
+      "content_hash": 3749453877261317204,
+      "dependencies": [],
+      "importer": "z-ideal-audio-source/1"
+    }
+  ]
+}

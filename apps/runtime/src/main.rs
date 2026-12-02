@@ -121,6 +121,9 @@ fn read_scene_bytes<R: Read>(reader: R, max_bytes: usize) -> Result<String, Stri
 struct LaunchConfig {
     scene: Option<PathBuf>,
     scripts: Option<PathBuf>,
+    audio: Option<PathBuf>,
+    package: Option<PathBuf>,
+    validate_package: Option<PathBuf>,
 }
 
 impl LaunchConfig {
@@ -137,14 +140,80 @@ impl LaunchConfig {
             let target = match name {
                 "--scene" => &mut config.scene,
                 "--scripts" => &mut config.scripts,
+                "--audio" => &mut config.audio,
+                "--package" => &mut config.package,
+                "--validate-package" => &mut config.validate_package,
                 _ => return Err(format!("unknown runtime option: {name}")),
             };
             if target.replace(PathBuf::from(value)).is_some() {
                 return Err(format!("duplicate runtime option: {name}"));
             }
         }
+        if config.package.is_some()
+            && (config.scene.is_some() || config.scripts.is_some() || config.audio.is_some())
+        {
+            return Err(
+                "--package cannot be combined with --scene, --scripts, or --audio".to_owned(),
+            );
+        }
+        if config.validate_package.is_some()
+            && (config.scene.is_some()
+                || config.scripts.is_some()
+                || config.audio.is_some()
+                || config.package.is_some())
+        {
+            return Err(
+                "--validate-package cannot be combined with --package, --scene, --scripts, or --audio"
+                    .to_owned(),
+            );
+        }
         Ok(config)
     }
+}
+
+#[derive(Debug)]
+struct ResolvedGamePackage {
+    scene_path: PathBuf,
+    scripts_path: Option<PathBuf>,
+    audio_path: Option<PathBuf>,
+    game_name: String,
+    file_count: usize,
+}
+
+fn validate_game_package_target(target_os: &str, target_arch: &str) -> Result<(), String> {
+    let current_os = std::env::consts::OS;
+    let current_arch = std::env::consts::ARCH;
+    if target_os != current_os || target_arch != current_arch {
+        return Err(format!(
+            "game package targets {target_os}/{target_arch}, but this runtime is {current_os}/{current_arch}"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_game_package(package_directory: &Path) -> Result<ResolvedGamePackage, String> {
+    let manifest = z_ideal_assets::GamePackageManifest::load(package_directory)
+        .map_err(|error| format!("game package verification failed: {error}"))?;
+    validate_game_package_target(&manifest.target_os, &manifest.target_arch)?;
+    let package_root = package_directory.canonicalize().map_err(|error| {
+        format!(
+            "could not resolve verified game package {}: {error}",
+            package_directory.display()
+        )
+    })?;
+    Ok(ResolvedGamePackage {
+        scene_path: package_root.join(&manifest.entry_scene),
+        scripts_path: manifest
+            .scripts_package
+            .as_ref()
+            .map(|scripts| package_root.join(scripts)),
+        audio_path: manifest
+            .audio_package
+            .as_ref()
+            .map(|audio| package_root.join(audio)),
+        game_name: manifest.game_name,
+        file_count: manifest.files.len(),
+    })
 }
 
 fn load_scene_assets(
@@ -262,11 +331,44 @@ struct GameRuntime {
 }
 
 impl GameRuntime {
-    fn new(config: LaunchConfig) -> Result<Self, String> {
+    fn new(mut config: LaunchConfig) -> Result<Self, String> {
+        if let Some(package_directory) = config.package.take() {
+            let package = resolve_game_package(&package_directory)?;
+            tracing::info!(
+                game = %package.game_name,
+                files = package.file_count,
+                scene = %package.scene_path.display(),
+                "verified game package before runtime startup"
+            );
+            config.scene = Some(package.scene_path);
+            config.scripts = package.scripts_path;
+            config.audio = package.audio_path;
+        }
+
         let mut simulation = RuntimeSimulation::new(RuntimeSimulationConfig::default())
             .map_err(|error| format!("could not initialize runtime simulation: {error}"))?;
         let mut asset_cache = AssetCache::new();
         let mut render_camera = None;
+
+        if let Some(package_directory) = config.audio {
+            let package = z_ideal_runtime::RuntimeAudioPackage::open_cooked(&package_directory)
+                .map_err(|error| {
+                    format!(
+                        "could not open cooked audio package {}: {error}",
+                        package_directory.display()
+                    )
+                })?;
+            let engine = z_ideal_audio::AudioEngine::open_default()
+                .map_err(|error| format!("could not initialize runtime audio device: {error}"))?;
+            let clips = simulation
+                .mount_audio_package(&package, engine)
+                .map_err(|error| format!("could not mount runtime audio package: {error}"))?;
+            tracing::info!(
+                package = %package.directory().display(),
+                clips,
+                "mounted verified audio package"
+            );
+        }
 
         if let Some(package_directory) = config.scripts {
             let package = RuntimeScriptPackage::open(&package_directory).map_err(|error| {
@@ -476,13 +578,16 @@ impl PlatformApplication for GameRuntime {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => {
-                let now = Instant::now();
+                let frame_started = Instant::now();
+                let now = frame_started;
                 let elapsed = now.saturating_duration_since(self.last_frame);
                 self.last_frame = now;
+                let simulation_started = Instant::now();
                 let report = self
                     .simulation
                     .advance(elapsed)
                     .map_err(Self::report_error)?;
+                let simulation_time = simulation_started.elapsed();
                 self.frame_count = self.frame_count.saturating_add(1);
                 if !report.script_diagnostics.is_empty() {
                     tracing::warn!(
@@ -578,6 +683,13 @@ impl PlatformApplication for GameRuntime {
                         WindowFrameResult::Suspended | WindowFrameResult::Skipped => {}
                     }
                 }
+                tracing::trace!(
+                    frame = self.frame_count,
+                    frame_interval_ms = elapsed.as_secs_f64() * 1_000.0,
+                    simulation_cpu_ms = simulation_time.as_secs_f64() * 1_000.0,
+                    frame_work_cpu_ms = frame_started.elapsed().as_secs_f64() * 1_000.0,
+                    "runtime frame timing"
+                );
             }
             WindowEvent::Resized(size) => {
                 self.minimized = size.width == 0 || size.height == 0;
@@ -642,14 +754,47 @@ fn print_help() {
     println!(
         "Z Ideal Runtime
          Usage:
-           z-ideal-runtime-app [--scene <scene.json>] [--scripts <cooked-package-directory>]
+           z-ideal-runtime-app [--scene <scene.zscene>] [--scripts <cooked-package-directory>] [--audio <cooked-audio-directory>]
+           z-ideal-runtime-app --package <game-package-directory>
+           z-ideal-runtime-app --validate-package <game-package-directory>
            z-ideal-runtime-app --help
 
          Options:
-           --scene    Load a versioned ECS scene document before starting the event loop.
-           --scripts  Mount a verified cooked Lua script package before loading the scene.
+           --scene    Load a versioned ECS scene document (development workflow).
+           --scripts  Mount a verified cooked Lua script package (development workflow).
+           --audio    Mount a verified cooked audio package (development workflow).
+           --package  Verify a game manifest and all inventoried files, then load its entry scene,
+                      optional Lua package, and optional audio package. Cannot be combined with
+                      --scene, --scripts, or --audio.
+           --validate-package  Verify package files and target compatibility, then exit without
+                               opening a window, Vulkan device, or audio device.
 "
     );
+}
+
+fn install_panic_diagnostics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let location = panic
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "unknown location".to_owned());
+        let message = panic
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        tracing::error!(%location, %message, "runtime panic; capture stderr and RUST_BACKTRACE=1 output when reporting this failure");
+        default_hook(panic);
+    }));
 }
 
 fn main() -> ExitCode {
@@ -657,6 +802,19 @@ fn main() -> ExitCode {
         eprintln!("failed to initialize logging: {error}");
         return ExitCode::FAILURE;
     }
+
+    install_panic_diagnostics();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        target_os = std::env::consts::OS,
+        target_arch = std::env::consts::ARCH,
+        profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        "starting Z Ideal runtime"
+    );
 
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--help" {
@@ -666,8 +824,22 @@ fn main() -> ExitCode {
 
     let result = LaunchConfig::parse(args)
         .map_err(PlatformError::Application)
-        .and_then(|config| GameRuntime::new(config).map_err(PlatformError::Application))
-        .and_then(PlatformEventLoop::run);
+        .and_then(|mut config| -> Result<(), PlatformError> {
+            if let Some(package_directory) = config.validate_package.take() {
+                let package =
+                    resolve_game_package(&package_directory).map_err(PlatformError::Application)?;
+                tracing::info!(
+                    game = %package.game_name,
+                    files = package.file_count,
+                    scene = %package.scene_path.display(),
+                    "game package validation succeeded without starting graphics"
+                );
+                Ok(())
+            } else {
+                let runtime = GameRuntime::new(config).map_err(PlatformError::Application)?;
+                PlatformEventLoop::run(runtime)
+            }
+        });
     match result {
         Ok(()) => {
             tracing::info!("Z Ideal runtime exited cleanly");
@@ -686,7 +858,8 @@ mod tests {
     use super::{
         GameRuntime, LaunchConfig, MAX_RUNTIME_IMPORTED_PAYLOAD_BYTES, MAX_RUNTIME_SCENE_ASSETS,
         MAX_RUNTIME_SCENE_BYTES, add_runtime_payload_bytes, imported_payload_bytes,
-        load_scene_assets, read_scene_bytes, runtime_gltf_import_options, scene_project_root,
+        load_scene_assets, read_scene_bytes, resolve_game_package, runtime_gltf_import_options,
+        scene_project_root, validate_game_package_target,
     };
     use std::{ffi::OsString, io::Cursor, path::Path, time::Duration};
 
@@ -899,13 +1072,155 @@ mod tests {
                 "--scene",
                 "build/scene.json",
                 "--scripts",
-                "build/scripts"
+                "build/scripts",
+                "--audio",
+                "build/audio"
             ]))
             .expect("parse launch config"),
             LaunchConfig {
                 scene: Some("build/scene.json".into()),
                 scripts: Some("build/scripts".into()),
+                audio: Some("build/audio".into()),
+                package: None,
+                validate_package: None,
             }
+        );
+    }
+
+    #[test]
+    fn resolves_only_verified_game_packages() {
+        use std::{
+            fs,
+            path::PathBuf,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        use z_ideal_assets::GamePackageManifest;
+
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let root: PathBuf = std::env::temp_dir().join(format!(
+            "z-ideal-runtime-package-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("scenes")).expect("create package");
+        fs::create_dir_all(root.join("scripts")).expect("create scripts");
+        fs::create_dir_all(root.join("audio")).expect("create audio package");
+        fs::write(root.join("scenes/main.zscene"), b"scene").expect("write scene");
+        fs::write(root.join("scripts/manifest.json"), b"{}").expect("write script package marker");
+        fs::write(root.join("audio/audio-manifest.json"), b"{}")
+            .expect("write audio package marker");
+        let manifest = GamePackageManifest::build(
+            &root,
+            "Package test",
+            "scenes/main.zscene",
+            Some("scripts".to_owned()),
+            Some("audio".to_owned()),
+        )
+        .expect("build manifest");
+        manifest.write(&root).expect("write manifest");
+        let resolved = resolve_game_package(&root).expect("verify package");
+        assert_eq!(
+            resolved.scene_path,
+            root.canonicalize().unwrap().join("scenes/main.zscene")
+        );
+        assert_eq!(resolved.game_name, "Package test");
+        assert_eq!(resolved.file_count, 3);
+        assert_eq!(
+            resolved.scripts_path.as_deref(),
+            Some(root.canonicalize().unwrap().join("scripts").as_path())
+        );
+        assert_eq!(
+            resolved.audio_path.as_deref(),
+            Some(root.canonicalize().unwrap().join("audio").as_path())
+        );
+        fs::write(root.join("scenes/main.zscene"), b"tampered").expect("tamper scene");
+        assert!(
+            resolve_game_package(&root)
+                .expect_err("tampered package must fail")
+                .contains("game package verification failed")
+        );
+        fs::remove_dir_all(&root).expect("remove package");
+    }
+
+    #[test]
+    fn rejects_game_packages_for_another_target() {
+        let other_os = if std::env::consts::OS == "windows" {
+            "linux"
+        } else {
+            "windows"
+        };
+        assert!(
+            validate_game_package_target(other_os, std::env::consts::ARCH)
+                .expect_err("different operating system must fail")
+                .contains("targets")
+        );
+        assert!(validate_game_package_target(std::env::consts::OS, "unsupported-arch").is_err());
+        assert!(validate_game_package_target(std::env::consts::OS, std::env::consts::ARCH).is_ok());
+    }
+
+    #[test]
+    fn parses_package_launch_path() {
+        assert_eq!(
+            LaunchConfig::parse(args(&["--package", "release/game"])).expect("package option"),
+            LaunchConfig {
+                scene: None,
+                scripts: None,
+                audio: None,
+                package: Some("release/game".into()),
+                validate_package: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_headless_package_validation_path() {
+        assert_eq!(
+            LaunchConfig::parse(args(&["--validate-package", "release/game"]))
+                .expect("parse validation option"),
+            LaunchConfig {
+                scene: None,
+                scripts: None,
+                audio: None,
+                package: None,
+                validate_package: Some("release/game".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_validation_mode_combined_with_other_launch_modes() {
+        assert!(
+            LaunchConfig::parse(args(&["--validate-package", "game", "--package", "game"]))
+                .is_err()
+        );
+        assert!(
+            LaunchConfig::parse(args(&[
+                "--validate-package",
+                "game",
+                "--scene",
+                "scene.zscene"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_package_combined_with_development_options() {
+        assert!(
+            LaunchConfig::parse(args(&[
+                "--package",
+                "release/game",
+                "--scene",
+                "scene.zscene"
+            ]))
+            .is_err()
+        );
+        assert!(
+            LaunchConfig::parse(args(&["--package", "release/game", "--scripts", "scripts"]))
+                .is_err()
+        );
+        assert!(
+            LaunchConfig::parse(args(&["--package", "release/game", "--audio", "audio"])).is_err()
         );
     }
 
@@ -914,6 +1229,7 @@ mod tests {
         assert!(LaunchConfig::parse(args(&["--scene"])).is_err());
         assert!(LaunchConfig::parse(args(&["--scene", "a.json", "--scene", "b.json"])).is_err());
         assert!(LaunchConfig::parse(args(&["--unknown", "value"])).is_err());
+        assert!(LaunchConfig::parse(args(&["--package", "a", "--package", "b"])).is_err());
     }
 
     #[test]

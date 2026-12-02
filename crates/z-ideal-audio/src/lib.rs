@@ -764,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an available native audio output device and plays a short test tone"]
+    #[ignore = "requires an available native audio output device and plays a one-second test tone"]
     fn native_default_device_smoke_test() {
         use std::time::Duration;
 
@@ -788,7 +788,7 @@ mod tests {
                 },
             )
             .expect("native voice should start");
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_secs(1));
         assert!(engine.stop(voice).expect("native voice should stop"));
         engine.shutdown().expect("native device should shut down");
         assert!(!engine.is_running());
