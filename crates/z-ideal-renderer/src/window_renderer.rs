@@ -1,4 +1,6 @@
 //! Persistent Vulkan window presentation and clear-frame orchestration.
+use std::{sync::Arc, time::Duration};
+
 use ash::vk;
 use winit::window::Window;
 
@@ -6,7 +8,7 @@ use crate::{
     CommandPoolConfig, FrameStart, ImageConfig, ImageViewConfig, RenderPassAttachmentConfig,
     RenderPassAttachmentReference, RenderPassConfig, RenderPassDependency, RenderPassSubpassConfig,
     SwapchainConfig, VulkanCommandBuffer, VulkanCommandPool, VulkanConfig, VulkanContext,
-    VulkanError, VulkanFrameScheduler, VulkanImage, VulkanQueue, VulkanRenderPass,
+    VulkanDevice, VulkanError, VulkanFrameScheduler, VulkanImage, VulkanQueue, VulkanRenderPass,
     VulkanSwapchainFramebuffer,
 };
 
@@ -42,6 +44,108 @@ pub trait WindowFrameRecorder<'device> {
         'swapchain: 'frame;
 }
 
+struct GpuFrameTimestampQueries {
+    device: Arc<VulkanDevice>,
+    pool: vk::QueryPool,
+    valid_bits: u32,
+    timestamp_period_ns: f32,
+}
+
+impl GpuFrameTimestampQueries {
+    fn new(device: Arc<VulkanDevice>) -> Result<Option<Self>, VulkanError> {
+        let valid_bits = device.graphics_timestamp_valid_bits();
+        if valid_bits == 0 {
+            return Ok(None);
+        }
+        let timestamp_period_ns = device.timestamp_period_ns();
+        if valid_bits > 64 || !timestamp_period_ns.is_finite() || timestamp_period_ns <= 0.0 {
+            return Err(VulkanError::Api {
+                operation: "validate graphics queue timestamp properties",
+                result: vk::Result::ERROR_INITIALIZATION_FAILED,
+            });
+        }
+        let create_info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2);
+        // SAFETY: The logical device is live and the query pool configuration is valid.
+        let pool =
+            unsafe { device.handle().create_query_pool(&create_info, None) }.map_err(|result| {
+                VulkanError::Api {
+                    operation: "create GPU frame timestamp query pool",
+                    result,
+                }
+            })?;
+        Ok(Some(Self {
+            device,
+            pool,
+            valid_bits,
+            timestamp_period_ns,
+        }))
+    }
+
+    fn record_start(
+        &self,
+        recording: &mut crate::CommandBufferRecording<'_, '_, '_>,
+    ) -> Result<(), VulkanError> {
+        recording.reset_query_pool(self.pool, 0, 2)?;
+        recording.write_timestamp(self.pool, 0, vk::PipelineStageFlags::TOP_OF_PIPE)
+    }
+
+    fn record_end(
+        &self,
+        recording: &mut crate::CommandBufferRecording<'_, '_, '_>,
+    ) -> Result<(), VulkanError> {
+        recording.write_timestamp(self.pool, 1, vk::PipelineStageFlags::BOTTOM_OF_PIPE)
+    }
+
+    fn resolve(&self) -> Result<Duration, VulkanError> {
+        let mut timestamps = [0_u64; 2];
+        // SAFETY: The frame submission fence has signaled, so both timestamp queries
+        // have completed and the two-element result buffer is correctly sized.
+        unsafe {
+            self.device.handle().get_query_pool_results(
+                self.pool,
+                0,
+                &mut timestamps,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        }
+        .map_err(|result| VulkanError::Api {
+            operation: "read GPU frame timestamp queries",
+            result,
+        })?;
+        let ticks = timestamp_delta_ticks(timestamps[0], timestamps[1], self.valid_bits).ok_or(
+            VulkanError::Api {
+                operation: "calculate GPU frame timestamp delta",
+                result: vk::Result::ERROR_UNKNOWN,
+            },
+        )?;
+        let elapsed_ns = ticks as f64 * f64::from(self.timestamp_period_ns);
+        Ok(Duration::from_secs_f64(elapsed_ns / 1_000_000_000.0))
+    }
+}
+
+impl Drop for GpuFrameTimestampQueries {
+    fn drop(&mut self) {
+        // SAFETY: The query pool was created by this still-live device owner.
+        unsafe {
+            self.device.handle().destroy_query_pool(self.pool, None);
+        }
+    }
+}
+
+fn timestamp_delta_ticks(start: u64, end: u64, valid_bits: u32) -> Option<u64> {
+    if valid_bits == 0 || valid_bits > 64 {
+        return None;
+    }
+    let mask = if valid_bits == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << valid_bits) - 1
+    };
+    Some(end.wrapping_sub(start) & mask)
+}
+
 /// Owns persistent Vulkan presentation state for one native window.
 ///
 /// The frame recorder interface accepts backend-specific scene extraction and draw
@@ -56,6 +160,8 @@ pub struct VulkanWindowRenderer {
     command_pool: VulkanCommandPool<'static>,
     command_buffer: vk::CommandBuffer,
     drawable_extent: [u32; 2],
+    gpu_timestamp_queries: Option<GpuFrameTimestampQueries>,
+    last_gpu_frame_elapsed: Option<Duration>,
 }
 
 impl VulkanWindowRenderer {
@@ -64,6 +170,27 @@ impl VulkanWindowRenderer {
         window: &Window,
         config: &VulkanConfig,
         swapchain_config: SwapchainConfig,
+    ) -> Result<Self, VulkanError> {
+        Self::new_internal(window, config, swapchain_config, false)
+    }
+
+    /// Creates a window renderer that also records optional graphics-queue GPU timestamps.
+    ///
+    /// If the selected graphics queue reports no valid timestamp bits, rendering remains
+    /// available and [`gpu_timestamps_enabled`](Self::gpu_timestamps_enabled) returns false.
+    pub fn new_with_gpu_timestamps(
+        window: &Window,
+        config: &VulkanConfig,
+        swapchain_config: SwapchainConfig,
+    ) -> Result<Self, VulkanError> {
+        Self::new_internal(window, config, swapchain_config, true)
+    }
+
+    fn new_internal(
+        window: &Window,
+        config: &VulkanConfig,
+        swapchain_config: SwapchainConfig,
+        enable_gpu_timestamps: bool,
     ) -> Result<Self, VulkanError> {
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -78,6 +205,11 @@ impl VulkanWindowRenderer {
         let command_pool =
             VulkanCommandPool::new_owned(context.device_owner(), CommandPoolConfig::default())?;
         let command_buffer = command_pool.allocate_primary()?.handle();
+        let gpu_timestamp_queries = if enable_gpu_timestamps {
+            GpuFrameTimestampQueries::new(context.device_owner())?
+        } else {
+            None
+        };
         Ok(Self {
             context,
             swapchain,
@@ -87,7 +219,21 @@ impl VulkanWindowRenderer {
             command_pool,
             command_buffer,
             drawable_extent: [size.width, size.height],
+            gpu_timestamp_queries,
+            last_gpu_frame_elapsed: None,
         })
+    }
+
+    /// Returns whether GPU frame timestamp queries are active.
+    #[must_use]
+    pub fn gpu_timestamps_enabled(&self) -> bool {
+        self.gpu_timestamp_queries.is_some()
+    }
+
+    /// Returns the GPU elapsed time for the most recently submitted frame, if available.
+    #[must_use]
+    pub fn last_gpu_frame_elapsed(&self) -> Option<Duration> {
+        self.last_gpu_frame_elapsed
     }
 
     /// Clones shared logical-device ownership for persistent resources that outlive a frame.
@@ -194,6 +340,7 @@ impl VulkanWindowRenderer {
         clear_color: [f32; 4],
         recorder: &mut R,
     ) -> Result<(WindowFrameResult, Option<R::Output>), R::Error> {
+        self.last_gpu_frame_elapsed = None;
         if self.drawable_extent[0] == 0 || self.drawable_extent[1] == 0 {
             return Ok((WindowFrameResult::Suspended, None));
         }
@@ -219,7 +366,7 @@ impl VulkanWindowRenderer {
         };
 
         let acquired_suboptimal = ticket.is_suboptimal();
-        let (present, output) = {
+        let (present, output, gpu_elapsed) = {
             let depth_view = self
                 .depth_image
                 .create_view(ImageViewConfig {
@@ -254,7 +401,17 @@ impl VulkanWindowRenderer {
                     },
                 },
             ];
+            if let Some(timestamp_queries) = &self.gpu_timestamp_queries {
+                timestamp_queries
+                    .record_start(&mut recording)
+                    .map_err(R::Error::from)?;
+            }
             let output = recorder.record_frame(&mut recording, &framebuffer, &clear_values)?;
+            if let Some(timestamp_queries) = &self.gpu_timestamp_queries {
+                timestamp_queries
+                    .record_end(&mut recording)
+                    .map_err(R::Error::from)?;
+            }
             let executable = recording.end().map_err(R::Error::from)?;
             let queue = VulkanQueue::graphics(self.context.device());
             let (present, mut submission) = ticket
@@ -269,8 +426,15 @@ impl VulkanWindowRenderer {
                 }
                 .into());
             }
-            (present, output)
+            let gpu_elapsed = self
+                .gpu_timestamp_queries
+                .as_ref()
+                .map(GpuFrameTimestampQueries::resolve)
+                .transpose()
+                .map_err(R::Error::from)?;
+            (present, output, gpu_elapsed)
         };
+        self.last_gpu_frame_elapsed = gpu_elapsed;
         if acquired_suboptimal
             || matches!(
                 present,
@@ -362,4 +526,22 @@ fn create_window_render_pass(
             }],
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamp_delta_ticks;
+
+    #[test]
+    fn timestamp_delta_handles_normal_and_wrapping_counters() {
+        assert_eq!(timestamp_delta_ticks(100, 175, 64), Some(75));
+        assert_eq!(timestamp_delta_ticks(250, 5, 8), Some(11));
+        assert_eq!(timestamp_delta_ticks(u64::MAX - 3, 2, 64), Some(6));
+    }
+
+    #[test]
+    fn timestamp_delta_rejects_invalid_counter_widths() {
+        assert_eq!(timestamp_delta_ticks(1, 2, 0), None);
+        assert_eq!(timestamp_delta_ticks(1, 2, 65), None);
+    }
 }

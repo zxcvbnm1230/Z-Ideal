@@ -328,6 +328,7 @@ struct FrameTimingSample {
     simulation_elapsed: Duration,
     render_elapsed: Duration,
     frame_work_elapsed: Duration,
+    gpu_render_elapsed: Option<Duration>,
 }
 
 #[derive(Debug, Default)]
@@ -363,6 +364,13 @@ impl FrameTimingWindow {
             duration_distribution(self.samples.iter().map(|sample| sample.render_elapsed));
         let frame_work_elapsed =
             duration_distribution(self.samples.iter().map(|sample| sample.frame_work_elapsed));
+        let gpu_samples: Vec<_> = self
+            .samples
+            .iter()
+            .filter_map(|sample| sample.gpu_render_elapsed)
+            .collect();
+        let gpu_render_elapsed =
+            (!gpu_samples.is_empty()).then(|| duration_distribution(gpu_samples.iter().copied()));
         tracing::info!(
             samples = self.samples.len(),
             frame_interval_p50_ms = frame_interval.p50_ms,
@@ -381,7 +389,12 @@ impl FrameTimingWindow {
             frame_work_elapsed_p95_ms = frame_work_elapsed.p95_ms,
             frame_work_elapsed_max_ms = frame_work_elapsed.max_ms,
             frame_work_elapsed_mean_ms = frame_work_elapsed.mean_ms,
-            "runtime frame profile window (host elapsed time; may include presentation wait; not GPU execution time)"
+            gpu_timestamp_samples = gpu_samples.len(),
+            gpu_render_elapsed_p50_ms = gpu_render_elapsed.map(|value| value.p50_ms),
+            gpu_render_elapsed_p95_ms = gpu_render_elapsed.map(|value| value.p95_ms),
+            gpu_render_elapsed_max_ms = gpu_render_elapsed.map(|value| value.max_ms),
+            gpu_render_elapsed_mean_ms = gpu_render_elapsed.map(|value| value.mean_ms),
+            "runtime frame profile window (host elapsed time; optional GPU timestamp; host may include presentation wait)"
         );
         self.samples.clear();
     }
@@ -605,14 +618,19 @@ impl PlatformApplication for GameRuntime {
                 minimized = self.minimized,
                 "runtime window created"
             );
-            let renderer = VulkanWindowRenderer::new(
-                &window,
-                &VulkanConfig {
-                    application_name: "Z Ideal Runtime".to_owned(),
-                    enable_validation: env::var_os("Z_IDEAL_VULKAN_VALIDATION").is_some(),
-                },
-                SwapchainConfig::default(),
-            )
+            let renderer_config = VulkanConfig {
+                application_name: "Z Ideal Runtime".to_owned(),
+                enable_validation: env::var_os("Z_IDEAL_VULKAN_VALIDATION").is_some(),
+            };
+            let renderer = if self.profile_frames {
+                VulkanWindowRenderer::new_with_gpu_timestamps(
+                    &window,
+                    &renderer_config,
+                    SwapchainConfig::default(),
+                )
+            } else {
+                VulkanWindowRenderer::new(&window, &renderer_config, SwapchainConfig::default())
+            }
             .map_err(|error| {
                 PlatformError::Application(format!(
                     "could not initialize Vulkan window renderer: {error}"
@@ -620,8 +638,14 @@ impl PlatformApplication for GameRuntime {
             })?;
             tracing::info!(
                 device = %renderer.device_info().name,
+                gpu_timestamps = renderer.gpu_timestamps_enabled(),
                 "Vulkan window renderer initialized"
             );
+            if self.profile_frames && !renderer.gpu_timestamps_enabled() {
+                tracing::warn!(
+                    "GPU timestamp queries are unavailable on the selected graphics queue; only host timings will be reported"
+                );
+            }
             if let Some(camera_entity) = self.render_camera {
                 let snapshot: RenderSceneSnapshot =
                     extract_render_scene(self.simulation.world(), camera_entity).map_err(
@@ -786,6 +810,10 @@ impl PlatformApplication for GameRuntime {
                         WindowFrameResult::Suspended | WindowFrameResult::Skipped => {}
                     }
                 }
+                let gpu_render_elapsed = self
+                    .renderer
+                    .as_ref()
+                    .and_then(VulkanWindowRenderer::last_gpu_frame_elapsed);
                 let render_elapsed_time = render_started.elapsed();
                 let frame_work_elapsed_time = frame_started.elapsed();
                 if self.profile_frames
@@ -794,6 +822,7 @@ impl PlatformApplication for GameRuntime {
                         simulation_elapsed: simulation_time,
                         render_elapsed: render_elapsed_time,
                         frame_work_elapsed: frame_work_elapsed_time,
+                        gpu_render_elapsed,
                     })
                 {
                     self.frame_timing.report_and_clear();
@@ -804,6 +833,8 @@ impl PlatformApplication for GameRuntime {
                     simulation_elapsed_ms = simulation_time.as_secs_f64() * 1_000.0,
                     render_elapsed_ms = render_elapsed_time.as_secs_f64() * 1_000.0,
                     frame_work_elapsed_ms = frame_work_elapsed_time.as_secs_f64() * 1_000.0,
+                    gpu_render_elapsed_ms =
+                        gpu_render_elapsed.map(|duration| duration.as_secs_f64() * 1_000.0),
                     "runtime frame timing"
                 );
             }

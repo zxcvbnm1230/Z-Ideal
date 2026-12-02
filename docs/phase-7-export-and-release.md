@@ -57,14 +57,15 @@ not describe them as signatures.
    missing files, modified files, traversal, and symlink escapes.
 5. **Release hardening — initial slice implemented:** runtime startup records
    version/OS/architecture/profile and panic diagnostics preserve both tracing
-   context and the default panic report. The runtime's opt-in `--profile-frames`
-   mode reports bounded 300-frame wall-clock elapsed-time distributions for
-   frame interval, simulation, render submission/presentation, and total frame
-   work. Measurements may include presentation waits; they do not measure
-   process CPU consumption or GPU execution time. Cargo-deny policy runs in CI.
-   Representative performance baselines, GPU timestamp profiling, final native
-   dependency review, reproducible artifact comparison, and platform GUI launch
-   validation remain release gates.
+   context and the default panic report. The opt-in `--profile-frames` mode
+   reports bounded 300-frame host timing distributions for frame interval,
+   simulation, render submission/presentation, and total frame work, plus
+   graphics-queue GPU timestamp distributions when supported. Host measurements
+   may include presentation waits; GPU timestamps measure recorded GPU commands
+   and exclude display scan-out. Cargo-deny policy runs in CI. Representative
+   performance baselines, final native Vulkan/GUI dependency review, independent
+   clean dependency rebuilds, and platform GUI launch validation remain release
+   gates.
 
 ## Implemented: game-package manifest contract
 
@@ -118,11 +119,11 @@ directory without overwriting existing output.
    symlink rejection are covered by package tests. The positive launch smoke
    test runs in Vulkan CI on Linux. Windows/macOS launch validation remains open.
 5. **Release hardening — initial slice implemented:** startup build metadata,
-   panic diagnostics, opt-in host-side elapsed-time frame distributions,
-   cargo-deny policy, and cross-platform CI are in place. Representative
-   performance baselines, GPU timestamp profiling, final native dependency
-   review, reproducible artifact comparison, and legal review of the declared
-   dual-license distribution remain open.
+   panic diagnostics, opt-in host/GPU timestamp frame distributions, cargo-deny
+   policy, and cross-platform CI are in place. Representative performance
+   baselines, final native Vulkan/GUI dependency review, independent clean
+   dependency rebuilds, Windows/macOS GUI launch, and legal review of the
+   declared dual-license distribution remain open.
 
 Cross-platform release executable builds now run on Ubuntu x86_64, Windows
 x86_64, macOS arm64, and macOS x86_64 CI runners. Each matrix job creates and
@@ -267,17 +268,21 @@ checks on 2026-12-02. Logs confirmed manifest verification, scene loading,
 glTF import, mesh upload,
 window creation, Vulkan renderer initialization on an NVIDIA GeForce 940MX,
 and a PBR draw and first presented frame. The process is intentionally
-terminated after ten seconds, so this verifies clean-room startup and rendering
+terminated after twenty seconds, allowing the profiling smoke to collect GPU
+timestamp windows; this verifies clean-room startup, rendering, and profiling
 but is not a long-duration stability test.
 
 The runtime now logs version, OS, architecture, and build profile at startup.
 Trace-level frame instrumentation records host-side elapsed time for the frame
 interval, simulation, render submission/presentation, and total frame work. The
-opt-in `--profile-frames` mode summarizes these wall-clock measurements every
-300 frames and on event-loop exit. Its frame clock starts after window and
-renderer initialization, excluding startup time from the first frame interval.
-Presentation waits may be included, and the measurements do not represent
-process CPU consumption or GPU execution time.
+opt-in `--profile-frames` mode summarizes these measurements every 300 frames
+and on event-loop exit. When the selected graphics queue supports timestamps,
+the window renderer also writes top-of-pipe and bottom-of-pipe timestamp queries
+around the frame command buffer and resolves them after the submission fence.
+The profile reports GPU command elapsed p50/p95/maximum/mean separately from
+host time. Its frame clock starts after window and renderer initialization,
+excluding startup time from the first frame interval. Host presentation waits
+may be included; GPU timestamps do not measure display scan-out or CPU work.
 A panic hook records panic location and payload through tracing while
 preserving the platform's default panic output.
 
@@ -585,7 +590,7 @@ Release executable compatibility baselines — 2026-12-02:
   runtime baselines. They are checked by unit tests so a later package edit
   cannot silently remove the documented prerequisites.
 
-Native audio dynamic-load inspection — commit db06239:
+Native audio dynamic-load inspection — commits db06239 and 8694013:
 - Windows 2025 x86_64: the native default-device smoke test opened, played its
   test tone through, and shut down the default audio device successfully. A
   PowerShell process-module snapshot while the test ran observed Windows
@@ -599,10 +604,31 @@ Native audio dynamic-load inspection — commit db06239:
   `AVFAudio`, `CoreAudioOrchestration`, `IsolatedCoreAudioClient`, and the
   `CoreAudio.component` implementation, with their transitive Apple system
   frameworks. No third-party audio library was observed.
+- macOS 15 arm64: the native default-device lifecycle test also passed; the
+  loader trace observed Apple's `CoreAudio.component` implementation.
 - These checks exercise miniaudio's native default-device audio path on the
-  hosted Windows and Intel macOS runners. They do not prove every audio backend
-  or driver on every OS version, nor capture dynamically loaded Vulkan/GUI
-  dependencies of the packaged application on Windows/macOS.
+  hosted Windows and both Intel and Apple-silicon macOS runners. They do not
+  prove every audio backend or driver on every OS version, nor capture
+  dynamically loaded Vulkan/GUI dependencies of the packaged application on
+  Windows/macOS.
+
+GPU timestamp profiling validation — 2026-12-02:
+- `--profile-frames` now creates a two-query Vulkan timestamp pool only when
+  requested and when the selected graphics queue advertises valid timestamp
+  bits. It records top-of-pipe and bottom-of-pipe markers around the frame
+  command buffer, waits for the submission fence, reads 64-bit results, masks
+  counter wrap using the queue's valid-bit width, and converts ticks using the
+  physical device's timestamp period. Unsupported queues are reported clearly
+  and retain host-only profiling.
+- The clean-room smoke now runs for twenty seconds with `--profile-frames` and
+  requires at least one non-empty GPU timestamp window, in addition to package,
+  scene, PBR draw, and presentation checks.
+- Local Linux release validation passed on an NVIDIA GeForce 940MX. Three
+  300-frame windows reported GPU elapsed p50 values of 0.711, 1.631, and
+  1.809 ms; the corresponding p95 values were 0.819, 1.692, and 1.935 ms.
+  Host frame-interval p50 was approximately 16.7 ms. This is a timestamp-path
+  smoke using the tiny one-triangle fixture, not a representative performance
+  benchmark or a GPU workload baseline.
 
 
 Validation rerun for commit 2a23691 — 2026-12-02:
@@ -628,11 +654,11 @@ Validation rerun for commit 2a23691 — 2026-12-02:
 Local frame-profiling validation — 2026-12-02:
 - A relocated release package was launched with `--profile-frames` on the
   NVIDIA GeForce 940MX. It presented the glTF PBR scene and emitted three
-  complete 300-frame host-elapsed timing summaries before shutdown.
+  complete 300-frame host and GPU timestamp summaries before shutdown.
 - The summaries reported frame interval, simulation, render submission/
-  presentation, and total frame-work p50/p95/maximum/mean values. This is a
-  functional smoke check on one Linux GPU, not a representative performance
-  baseline or GPU execution-time measurement.
+  presentation, total frame-work, and GPU command elapsed p50/p95/maximum/mean
+  values. The tiny fixture is a functional timestamp smoke, not a representative
+  performance baseline.
 
 Validation rerun for commit 3bd6b09 — 2026-12-02:
 - GitHub CI, native-platform validation, and Vulkan offscreen validation all
@@ -649,3 +675,15 @@ Validation rerun for commit 3bd6b09 — 2026-12-02:
 - This validates repeated application builds on one Linux host, not independent
   clean dependency builds or cross-platform reproducibility. Those remain open
   release gates.
+
+GPU timestamp implementation validation — 2026-12-02:
+- `cargo fmt --all`, renderer/runtime Clippy with `-D warnings`, and targeted
+  renderer/runtime tests passed (141 renderer tests and 19 runtime tests).
+- The release clean-room smoke passed with `Z_IDEAL_VULKAN_VALIDATION=1` on the
+  NVIDIA GeForce 940MX. The packaged glTF PBR frame was presented, the validation
+  layer reported no messages during the first PBR frame, and three 300-frame
+  windows returned nonzero GPU timestamp samples. The smoke also verified that
+  a mismatched package target is rejected before window creation.
+- The updated smoke now requires GPU timestamp samples and is part of the
+  Vulkan CI workflow. CI validation of this new query path is pending the next
+  GitHub run; the previous passing Vulkan run predates this change.

@@ -467,6 +467,53 @@ impl<'recording, 'pool, 'device> CommandBufferRecording<'recording, 'pool, 'devi
             .expect("recording guard owns its command buffer")
     }
 
+    pub(crate) fn reset_query_pool(
+        &mut self,
+        query_pool: vk::QueryPool,
+        first_query: u32,
+        query_count: u32,
+    ) -> Result<(), VulkanError> {
+        let buffer = self.buffer_mut();
+        buffer.require_recording()?;
+        if query_count == 0 {
+            return Err(VulkanError::InvalidCommandBufferState);
+        }
+        // SAFETY: The query pool belongs to this recording's device and the command
+        // buffer is recording on a queue that supports the requested query type.
+        unsafe {
+            buffer.pool.device.handle.cmd_reset_query_pool(
+                buffer.handle,
+                query_pool,
+                first_query,
+                query_count,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_timestamp(
+        &mut self,
+        query_pool: vk::QueryPool,
+        query: u32,
+        stage: vk::PipelineStageFlags,
+    ) -> Result<(), VulkanError> {
+        let buffer = self.buffer_mut();
+        buffer.require_recording()?;
+        if stage.is_empty() {
+            return Err(VulkanError::InvalidCommandBufferState);
+        }
+        // SAFETY: The query pool belongs to this recording's device and the stage
+        // is valid for the graphics queue used by the window renderer.
+        unsafe {
+            buffer
+                .pool
+                .device
+                .handle
+                .cmd_write_timestamp(buffer.handle, stage, query_pool, query);
+        }
+        Ok(())
+    }
+
     /// Ends recording and returns an executable command buffer retaining all bound descriptor leases.
     pub fn end(
         mut self,

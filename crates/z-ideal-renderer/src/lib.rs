@@ -701,6 +701,8 @@ pub struct VulkanDevice {
     graphics_queue: vk::Queue,
     graphics_queue_family: u32,
     graphics_queue_flags: vk::QueueFlags,
+    graphics_timestamp_valid_bits: u32,
+    timestamp_period_ns: f32,
     transfer_queue: vk::Queue,
     transfer_queue_family: u32,
     transfer_queue_flags: vk::QueueFlags,
@@ -866,6 +868,10 @@ impl VulkanDevice {
             .get(graphics_queue_family as usize)
             .map(|family| family.queue_flags)
             .ok_or(VulkanError::NoGraphicsDevice)?;
+        let graphics_timestamp_valid_bits = selected_queue_families
+            .get(graphics_queue_family as usize)
+            .map(|family| family.timestamp_valid_bits)
+            .ok_or(VulkanError::NoGraphicsDevice)?;
         let transfer_queue_flags = selected_queue_families
             .get(transfer_queue_family as usize)
             .map(|family| family.queue_flags)
@@ -913,6 +919,7 @@ impl VulkanDevice {
         };
         let max_sampler_anisotropy = physical_device_properties.limits.max_sampler_anisotropy;
         let max_sampler_lod_bias = physical_device_properties.limits.max_sampler_lod_bias;
+        let timestamp_period_ns = physical_device_properties.limits.timestamp_period;
         let max_push_constants_size = physical_device_properties.limits.max_push_constants_size;
         let min_uniform_buffer_offset_alignment = physical_device_properties
             .limits
@@ -986,6 +993,8 @@ impl VulkanDevice {
             graphics_queue,
             graphics_queue_family,
             graphics_queue_flags,
+            graphics_timestamp_valid_bits,
+            timestamp_period_ns,
             transfer_queue,
             transfer_queue_family,
             transfer_queue_flags,
@@ -1044,6 +1053,20 @@ impl VulkanDevice {
     #[must_use]
     pub const fn graphics_queue_family(&self) -> u32 {
         self.graphics_queue_family
+    }
+
+    /// Returns the number of valid bits in graphics-queue timestamp results.
+    ///
+    /// A value of zero means the selected queue family does not support timestamps.
+    #[must_use]
+    pub const fn graphics_timestamp_valid_bits(&self) -> u32 {
+        self.graphics_timestamp_valid_bits
+    }
+
+    /// Returns the graphics device timestamp period in nanoseconds per tick.
+    #[must_use]
+    pub const fn timestamp_period_ns(&self) -> f32 {
+        self.timestamp_period_ns
     }
 
     /// Returns the selected transfer-capable queue.

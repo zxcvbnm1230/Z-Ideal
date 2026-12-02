@@ -68,8 +68,8 @@ mv "$PROJECT" "$ROOT/source-project-unavailable"
 PACKAGE="$ROOT/relocated/game"
 cd "$PACKAGE"
 set +e
-timeout --signal=TERM --kill-after=3s 10s \
-    "./bin/$(basename "$RUNTIME")" --package . > "$ROOT/runtime.log" 2>&1
+timeout --signal=TERM --kill-after=3s 20s \
+    "./bin/$(basename "$RUNTIME")" --package . --profile-frames > "$ROOT/runtime.log" 2>&1
 STATUS=$?
 set -e
 
@@ -94,8 +94,21 @@ if ! grep -q "first Vulkan frame submitted and presented" "$ROOT/runtime.log"; t
     echo "runtime did not present a Vulkan frame from the relocated package" >&2
     exit 1
 fi
+if ! python3 - "$ROOT/runtime.log" <<'PYPROFILE'
+import pathlib
+import re
+import sys
 
-echo "PASS: relocated runtime verified the package, imported and rendered its glTF scene, and presented a Vulkan frame without the source project."
+log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+if not re.search(r"gpu_timestamp_samples\s*=\s*[1-9][0-9]*", log):
+    raise SystemExit("runtime did not report GPU timestamp samples while profiling the Vulkan frame")
+PYPROFILE
+then
+    exit 1
+fi
+
+echo "PASS: relocated runtime verified the package, rendered and presented its glTF scene, and reported GPU timestamp samples without the source project."
 
 # The target metadata is checked before native window or Vulkan initialization.
 MISMATCH_PACKAGE="$ROOT/target-mismatch"
