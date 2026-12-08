@@ -56,7 +56,7 @@ jobs:
       - name: Validate relocated package without graphics
         run: python scripts/phase7-cross-platform-package-smoke.py --binary-dir target/release
       - name: Upload release executables and archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: z-ideal-release-${{ matrix.platform }}
           path: |
